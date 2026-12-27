@@ -1,0 +1,28 @@
+{
+  "name": "carrier",
+  "rtsCompliant": false,
+  "sprite": {
+    "dirs": 32,
+    "cell": 512,
+    "yaw0": "front(+x)",
+    "yawStep": 11.25,
+    "pivot": [
+      0.5,
+      1.0
+    ]
+  },
+  "anims": {
+    "Idle": {
+      "duration": 5,
+      "loop": true
+    },
+    "Launch": {
+      "duration": 3.0,
+      "loop": false
+    },
+    "Land": {
+      "duration": 3.0,
+      "loop": false
+    }
+  }
+}

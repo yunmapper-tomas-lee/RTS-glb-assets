@@ -3,11 +3,12 @@
   "unitType": "tracked",
   "speed": 3.2,
   "walkCycleDistance": 1.26,
+  "rtsCompliant": true,
   "sprite": {
-    "dirs": 8,
+    "dirs": 32,
     "cell": 512,
     "yaw0": "front(+x)",
-    "yawStep": 45.0,
+    "yawStep": 11.25,
     "pivot": [
       0.5,
       1.0

@@ -1,0 +1,24 @@
+{
+  "name": "attack_dog",
+  "rtsCompliant": false,
+  "sprite": {
+    "dirs": 32,
+    "cell": 512,
+    "yaw0": "front(+x)",
+    "yawStep": 11.25,
+    "pivot": [
+      0.5,
+      1.0
+    ]
+  },
+  "anims": {
+    "Idle": {
+      "duration": 2.4,
+      "loop": true
+    },
+    "Run": {
+      "duration": 0.6,
+      "loop": true
+    }
+  }
+}
