@@ -7,6 +7,27 @@
 - 渲染器与 GLB 导出共用同一采样语义。
 """
 import math
+from typing import TypedDict
+
+# 动画数据结构别名（供类型标注与阅读；运行时仍是普通 dict/list）
+Keyframe = tuple[float, float]
+Keys = list[Keyframe]                      # 单通道关键帧，t 升序
+NodeChannels = dict[str, Keys]             # {"rx": [...], "ty": [...]}
+AnimationSpec = dict[str, NodeChannels]    # {节点名: 通道}
+AnimationSet = dict[str, AnimationSpec]    # {"Idle": {...}, "Walk": {...}, "Fire": {...}}
+
+
+class UnitMeta(TypedDict, total=False):
+    """引擎读取的 RTS 元数据（写进 GLB 根 extras 与 sprite meta.json）。"""
+
+    unitType: str            # infantry/dog/tracked/wheeled/air/sea/building
+    speed: float             # 建议移速（格/秒）
+    walkCycleDistance: float  # Walk 每循环位移（格），用于算播放速率
+    footprint: list[float]   # 预留：占地尺寸
+
+
+# 循环播放的动画轨：其余（Fire 等）为一次性动作
+LOOP_ANIM_NAMES = frozenset({"Idle", "Walk", "Move"})
 
 
 # ---------- 4x4 矩阵（行主序，点右乘） ----------
@@ -106,11 +127,12 @@ class Node:
 class Unit:
     __slots__ = ("name", "root", "animations", "meta")
 
-    def __init__(self, name, root, animations=None, meta=None):
+    def __init__(self, name: str, root: Node, animations: AnimationSet | None = None,
+                 meta: UnitMeta | None = None):
         self.name = name
         self.root = root
-        self.animations = animations or {}
-        self.meta = meta or {}   # RTS 元数据：unitType/speed/walkCycleDistance/footprint…
+        self.animations: AnimationSet = animations or {}
+        self.meta: UnitMeta = meta or {}
 
     def find(self, name):
         for n in self.root.walk():
@@ -180,3 +202,18 @@ def anim_duration(spec):
         for keys in props.values():
             dur = max(dur, keys[-1][0])
     return dur
+
+
+def anim_extras(unit, name, spec, *, loop_names=LOOP_ANIM_NAMES):
+    """clip extras 的唯一来源：GLB（glb.py）与 sprite meta.json（main.py）共用。
+
+    之前这里是两份副本（"新增第四轨必须改两处"）：现在只改这一处。
+    duration 统一保留 3 位小数，保证 GLB 与 meta.json 的数值一致。
+    legacy 写实单位可传自己的 loop_names（它们不套 RTS 三轨契约）。
+    """
+    extras = {"duration": round(anim_duration(spec), 3),
+              "loop": name in loop_names}
+    cycle = (unit.meta or {}).get("walkCycleDistance")
+    if name == "Walk" and cycle:
+        extras["cycleDistance"] = cycle
+    return extras

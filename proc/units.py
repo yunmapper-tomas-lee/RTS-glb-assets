@@ -1,5 +1,9 @@
 """6 种 RTS 单位的写实比例程序化造型（参考真实装备，RA2 配色）。
 
+**非 RTS 合规（legacy）**：这 6 个单位保留写实动作名（Move/Run/Bomb/Launch/Land），
+不套 Idle/Walk/Fire 三轨与 meta 契约；main.py 只在 --legacy 时导出，
+并隔离到 generated/legacy/，避免与 RA2 单位混在一起造成契约误读。
+
 坐标约定：+x 模型前方，y 高度，z 左右；角度为度。
 参考原型：M1 坦克 / 德国牧羊犬 / 现代步兵(7.5 头身) / A-6 入侵者 / M198 榴弹炮 / 尼米兹航母。
 
@@ -9,6 +13,9 @@ import math
 
 from . import geom
 from .model import Node, Unit, mat_apply, mat_trs
+
+# legacy 动作名里哪些是循环播放（与 RTS 的 Idle/Walk/Move 不是同一套契约）
+LEGACY_LOOP_ANIMS = frozenset({"Idle", "Move", "Run"})
 
 
 def _c(hex_str):

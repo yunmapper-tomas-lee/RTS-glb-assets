@@ -198,3 +198,59 @@ def merge(meshes):
         verts.extend(m.verts)
         faces.extend([[base + i for i in f] for f in m.faces])
     return Mesh(verts, faces)
+
+
+# ========== 面法线 / 朝外校准（GLB 导出与 sprite 渲染共用的唯一实现） ==========
+# 以前 glb._face_normal + render._mesh_faces 各写一份，已经演化出行为差异
+# （render 有 |n|=0 保护、glb 没有）。现在两边都走这里，只改一处。
+
+def newell_normal(w):
+    """Newell 法求多边形法线（未归一化，模长 = 2×面积；对非平面面片取平均）。"""
+    nx = ny = nz = 0.0
+    for i in range(len(w)):
+        p, q = w[i], w[(i + 1) % len(w)]
+        nx += (p[1] - q[1]) * (p[2] + q[2])
+        ny += (p[2] - q[2]) * (p[0] + q[0])
+        nz += (p[0] - q[0]) * (p[1] + q[1])
+    return nx, ny, nz
+
+
+def centroid(pts):
+    """顶点均值。注意：这是朝外校准的判据中心，对开壳/偏心多体会失准（已知局限）。"""
+    n = len(pts)
+    return tuple(sum(v[k] for v in pts) / n for k in range(3))
+
+
+def iter_world_faces(verts, faces, center=None):
+    """遍历世界坐标面：yield (w, unit_normal, face_center, area)。
+
+    法线方向已按"相对 center 朝外"校准；环绕序写反也不会翻面。
+    center 缺省为顶点均值（render 用）；导出端传入变换后的 mesh 中心以保持原行为。
+    """
+    if center is None:
+        center = centroid(verts)
+    for face in faces:
+        w = [verts[i] for i in face]
+        if len(w) < 3:
+            continue
+        nx, ny, nz = newell_normal(w)
+        fc = centroid(w)
+        if nx * (fc[0] - center[0]) + ny * (fc[1] - center[1]) + nz * (fc[2] - center[2]) < 0:
+            nx, ny, nz = -nx, -ny, -nz
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+        unit = (nx / ln, ny / ln, nz / ln) if ln else (0.0, 0.0, 0.0)
+        yield w, unit, fc, ln / 2
+
+
+def iter_faces(mesh, xf=None):
+    """遍历 mesh 的面（可选先做 4x4 变换）：yield (w, unit_normal, face_center, area)。
+
+    朝外校准中心 = 变换后的 mesh 顶点均值，与旧 glb 导出行为逐位一致。
+    """
+    if xf is None:
+        yield from iter_world_faces(mesh.verts, mesh.faces)
+        return
+    from .model import mat_apply
+    verts = [mat_apply(xf, v) for v in mesh.verts]
+    center = mat_apply(xf, centroid(mesh.verts))
+    yield from iter_world_faces(verts, mesh.faces, center)

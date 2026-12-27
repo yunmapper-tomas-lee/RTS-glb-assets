@@ -4,12 +4,19 @@
 - 光照：方向光 L，面亮度 = ambient + diff·max(0, n·L)，斜面/曲面自然渐变；
 - painter：按面心深度（面心·CAM）排序，背面剔除；
 - 无阴影：生成的照片与 GLB 一律不带地面阴影（阴影管线已移除）。
+
+性能要点（实测）：
+- 单位世界坐标一帧只算一次，32 个方向只做绕 y 旋转（旧实现每个方向重算整棵节点树）；
+- `render_dirs` 先用全部方向的并集求一个视窗 lock，再逐方向绘制——换向时模型大小不跳；
+- 真正的耗时在 `_bleed_rgb`（旧实现每张 512 tile 约 6.5 s，占 97%）：改为只处理
+  "已填色像素的邻接前沿"，结果与逐次全图扩散逐位一致，但不再对整幅图做 float 运算。
 """
 import math
 
 from PIL import Image, ImageDraw
 
-from .model import mat_apply, mat_mul, mat_trs, sample_anim
+from . import geom
+from .model import anim_duration, mat_apply, mat_identity, mat_mul, mat_trs, sample_anim
 
 # 投影参数：仰角 = atan(h / (√2·d))，h=1.4 ≈ 44.7°
 _D, _H = 1.0, 1.4
@@ -28,9 +35,26 @@ AMBIENT = 0.32
 DIFFUSE = 0.78
 SS = 3  # 超采样倍数
 
+# 背面剔除阈值：判据是角度（≈cos 89.4°），所以必须用单位法线比，与面面积无关
+FACE_EPS = 0.01
+
+# 可用的方向密度：4/8/16/32/64 同为 2 的幂，高档位取偶数下标即得低档位（同源不抖）
+DIR_CHOICES = (4, 8, 16, 32, 64)
+
+
+class RenderError(ValueError):
+    """渲染失败（无可见面 / 方向数非法等）。"""
+
+
+def validate_dirs(dirs):
+    """方向数必须是 2 的幂（4..64）：保证 32→16→8→4 取偶数下标嵌套同源。"""
+    if not isinstance(dirs, int) or dirs not in DIR_CHOICES:
+        raise RenderError(f"dirs 须为 {DIR_CHOICES} 之一，收到 {dirs!r}")
+    return dirs
+
 
 def _world_parts(unit, pose):
-    """[(rgb, [世界顶点], faces, shiny)]"""
+    """[(rgb, [世界顶点], faces, shiny)]——一帧只遍历一次节点树。"""
     out = []
 
     def rec(node, parent_m):
@@ -45,7 +69,7 @@ def _world_parts(unit, pose):
         for c in node.children:
             rec(c, m)
 
-    rec(unit.root, [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)])
+    rec(unit.root, mat_identity())
     return out
 
 
@@ -62,37 +86,24 @@ def _project(v):
             v[0] * EY[0] + v[1] * EY[1] + v[2] * EY[2])
 
 
-def _mesh_faces(color, verts, faces, shiny=False):
-    """返回 [(depth, [屏幕点], fill_rgb, edge_rgb)]。"""
-    center = tuple(sum(v[k] for v in verts) / len(verts) for k in range(3))
+def _mesh_faces(color, verts, faces, shiny=False, center=None):
+    """返回 [(depth, [屏幕点], fill_rgb, edge_rgb)]。法线走 geom 共享内核（已朝外校准）。"""
+    if not verts:
+        return []
+    if center is None:
+        center = geom.centroid(verts)
     r, g, b = color
     out = []
-    for face in faces:
-        w = [verts[i] for i in face]
-        if len(w) < 3:
-            continue
-        # 世界法线（Newell 法，适配任意多边形）
-        nx = ny = nz = 0.0
-        for i in range(len(w)):
-            p, q = w[i], w[(i + 1) % len(w)]
-            nx += (p[1] - q[1]) * (p[2] + q[2])
-            ny += (p[2] - q[2]) * (p[0] + q[0])
-            nz += (p[0] - q[0]) * (p[1] + q[1])
-        fc = tuple(sum(v[k] for v in w) / len(w) for k in range(3))
-        outward = tuple(fc[k] - center[k] for k in range(3))
-        if nx * outward[0] + ny * outward[1] + nz * outward[2] < 0:
-            nx, ny, nz = -nx, -ny, -nz
+    for w, n, fc, _area in geom.iter_world_faces(verts, faces, center):
         depth = fc[0] * CAM[0] + fc[1] * CAM[1] + fc[2] * CAM[2]
-        ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
-        # 法线归一化后再剔除：阈值是角度判据（≈cos 89.4°），与面面积无关，
-        # 否则小部件（头、手指、耳朵）的面会因 |n| 太小被整体误杀
-        facing = (nx * CAM[0] + ny * CAM[1] + nz * CAM[2]) / ln
-        if facing <= 0.01:
+        facing = n[0] * CAM[0] + n[1] * CAM[1] + n[2] * CAM[2]
+        # 单位法线后再比阈值：角度判据，小部件不会因 |n| 太小被整体误杀
+        if facing <= FACE_EPS:
             continue
-        nl = (nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]) / ln
+        nl = n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]
         light = AMBIENT + DIFFUSE * max(0.0, nl)
         if shiny:
-            nh = (nx * HALF[0] + ny * HALF[1] + nz * HALF[2]) / ln
+            nh = n[0] * HALF[0] + n[1] * HALF[1] + n[2] * HALF[2]
             if nh > 0:
                 light += SPEC_STRENGTH * (nh ** SPEC_POWER)
         light = min(light, 1.12)
@@ -104,9 +115,8 @@ def _mesh_faces(color, verts, faces, shiny=False):
     return out
 
 
-def _collect(unit, yaw_deg, pose):
-    """返回可见面 all_faces：世界顶点（已绕 y 旋转 yaw）后计算。"""
-    parts = _world_parts(unit, pose)
+def _collect_from_parts(parts, yaw_deg):
+    """把已算好的世界坐标零件绕 y 旋转 yaw 后投影成可见面（每方向只做旋转）。"""
     th = math.radians(yaw_deg)
     cth, sth = math.cos(th), math.sin(th)
 
@@ -116,8 +126,16 @@ def _collect(unit, yaw_deg, pose):
 
     all_faces = []
     for color, verts, faces, sh in parts:
-        all_faces.extend(_mesh_faces(color, [yaw_v(v) for v in verts], faces, shiny=sh))
-    assert all_faces, "无可见面"
+        rv = [yaw_v(v) for v in verts]
+        all_faces.extend(_mesh_faces(color, rv, faces, shiny=sh))
+    return all_faces
+
+
+def _collect(unit, yaw_deg, pose):
+    """返回可见面 all_faces（快捷入口；render_dirs 请复用 _collect_from_parts 的缓存）。"""
+    all_faces = _collect_from_parts(_world_parts(unit, pose), yaw_deg)
+    if not all_faces:
+        raise RenderError("无可见面（检查背面剔除与朝外校准）")
     return all_faces
 
 
@@ -126,7 +144,7 @@ def _lock_of(all_faces, cell, pad):
     xs = [p[0] for _d, sp, _f, _e in all_faces for p in sp]
     ys = [p[1] for _d, sp, _f, _e in all_faces for p in sp]
     min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
-    span = max(max_x - min_x, max_y - min_y)
+    span = max(max_x - min_x, max_y - min_y) or 1.0   # 退化（单点/退化面）时不除零
     scale = cell * SS * (1 - 2 * pad) / span
     ox = cell * SS / 2 - (min_x + max_x) / 2 * scale
     oy = cell * SS * (1 - pad) - max_y * scale
@@ -137,6 +155,12 @@ def _bleed_rgb(img, iters=12):
     """把不透明像素的 RGB 扩散进透明区——LANCZOS 缩放才不会产生暗/黑边。
 
     alpha 通道不动；仅 RGB 传播，供半透明边缘像素插值用。
+
+    实现说明（为什么不是逐次全图扩散）：
+    原来的 12 次迭代每轮都对整幅图做 4 次 shift + float 累加，512 tile 要 6.5 s。
+    但公式上只有"与已知像素相邻的未填像素"会被写入，即每轮只会向外扩一圈。
+    这里只取这一圈前沿（frontier）并逐像素累加，运算顺序与原实现一致，
+    结果逐位相同；代价从 O(iter·W·H) 降到 O(iter·周长)。
     """
     import numpy as np
     arr = np.array(img)
@@ -144,34 +168,38 @@ def _bleed_rgb(img, iters=12):
     known = arr[:, :, 3] > 0
     if known.all() or not known.any():
         return img
+    h, w = known.shape
+    k = known.astype(np.uint8)
+    neighbor_shifts = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
-    def shift(a, dy, dx):
-        out = np.zeros_like(a)
-        h = a.shape[0]
-        w = a.shape[1] if a.ndim > 1 else 0
-        ys = slice(max(0, dy), h + min(0, dy))
-        yd = slice(max(0, -dy), h + min(0, -dy))
-        if a.ndim == 1:
-            out[yd] = a[ys]
-            return out
-        xs = slice(max(0, dx), w + min(0, dx))
-        xd = slice(max(0, -dx), w + min(0, -dx))
-        out[yd, xd] = a[ys, xs]
-        return out
-
-    known_f = known.astype(np.float32)
     for _ in range(iters):
-        weight = np.zeros(rgb.shape[:2], np.float32)
-        acc = np.zeros_like(rgb)
-        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            weight += shift(known_f, dy, dx)
-            acc += shift(rgb * known_f[..., None], dy, dx)
-        fill = (~known) & (weight > 0)
-        if not fill.any():
+        # 前沿 = 未填色且 4 邻域至少有一个已填色（与原实现 fill=(~known)&(weight>0) 等价）
+        count = np.zeros((h, w), np.uint8)
+        count[1:, :] += k[:-1, :]
+        count[:-1, :] += k[1:, :]
+        count[:, 1:] += k[:, :-1]
+        count[:, :-1] += k[:, 1:]
+        frontier = (~known) & (count > 0)
+        if not frontier.any():
             break
-        rgb[fill] = (acc / np.maximum(weight, 1e-6)[..., None])[fill]
-        known |= fill
-        known_f = known.astype(np.float32)
+        ys, xs = np.nonzero(frontier)
+        acc = np.zeros((len(ys), 3), np.float32)
+        weight = np.zeros(len(ys), np.float32)
+        for dy, dx in neighbor_shifts:
+            yy = ys + dy
+            xx = xs + dx
+            valid = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
+            if not valid.any():
+                continue
+            yc = np.clip(yy, 0, h - 1)
+            xc = np.clip(xx, 0, w - 1)
+            add = (known[yc, xc] & valid).astype(np.float32)
+            weight += add
+            acc += rgb[yc, xc] * add[:, None]
+        rgb[ys, xs] = acc / np.maximum(weight, 1e-6)[:, None]
+        known[ys, xs] = True
+        k[ys, xs] = 1
+
     arr[:, :, :3] = np.clip(rgb, 0, 255).astype(np.uint8)
     return Image.fromarray(arr, "RGBA")
 
@@ -202,13 +230,15 @@ def _draw(all_faces, lock, cell):
 
 def render_unit(unit, yaw_deg=0.0, anim_name=None, t=0.0, cell=512, pad=0.06, lock=None):
     pose = sample_anim(unit, anim_name, t) if anim_name else None
-    all_faces = _collect(unit, yaw_deg, pose)
+    parts = _world_parts(unit, pose)
+    all_faces = _collect_from_parts(parts, yaw_deg)
+    if not all_faces:
+        raise RenderError("无可见面（检查背面剔除与朝外校准）")
     return _draw(all_faces, lock or _lock_of(all_faces, cell, pad), cell)
 
 
 def anim_strip(unit, anim_name, frames=6, yaw_deg=45.0, cell=384, pad=0.08, gap=6):
     """某段动画的等间隔序列帧（所有帧共用由整段包围盒求出的视窗锁定）。"""
-    from .model import anim_duration
     dur = anim_duration(unit.animations[anim_name])
     ts = [dur * i / (frames - 1) for i in range(frames)]
     collected = [_collect(unit, yaw_deg, sample_anim(unit, anim_name, t)) for t in ts]
@@ -237,16 +267,22 @@ def sheet_of(tiles, cols=4, gap=8):
 def render_dirs(unit, dirs=32, anim_name=None, t=0.0, cell=512, pad=0.06):
     """返回 dirs 个水平朝向的 tile 列表（步长 360/dirs，yaw=0 为模型前方）。
 
-    32 向时取偶数下标即得 16 向、再取偶数即得 8 向，三层密度同源。
+    两阶段：① 一次求出所有方向的可见面与并集视窗；② 共用同一 lock 逐方向绘制。
+    这样 32→16→8 不只是抽帧同源，换向时模型缩放也不会"呼吸"。
     """
-    if not isinstance(dirs, int) or dirs < 4 or dirs > 64:
-        raise ValueError(f"dirs 须为 4..64 的整数（常用 8/16/32），收到 {dirs!r}")
+    validate_dirs(dirs)
+    pose = sample_anim(unit, anim_name, t) if anim_name else None
+    parts = _world_parts(unit, pose)          # 世界坐标只算一次（32 方向复用）
     step = 360.0 / dirs
-    return [render_unit(unit, yaw_deg=k * step, anim_name=anim_name, t=t, cell=cell, pad=pad)
-            for k in range(dirs)]
+    collected = [_collect_from_parts(parts, k * step) for k in range(dirs)]
+    union = [f for fs in collected for f in fs]
+    if not union:
+        raise RenderError("无可见面（检查背面剔除与朝外校准）")
+    lock = _lock_of(union, cell, pad)
+    return [_draw(fs, lock, cell) for fs in collected]
 
 
 def render_sheet(unit, cell=512, anim_name=None, t=0.0, dirs=8, cols=None, gap=8):
-    """dirs 个水平朝向的 sprite 拼板（8/16/32 向）。"""
+    """dirs 个水平朝向的 sprite 拼板（4/8/16/32/64 向）。"""
     tiles = render_dirs(unit, dirs=dirs, anim_name=anim_name, t=t, cell=cell)
     return sheet_of(tiles, cols=cols if cols is not None else (4 if dirs <= 8 else 8), gap=gap)

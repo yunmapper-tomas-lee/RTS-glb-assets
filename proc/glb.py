@@ -3,29 +3,41 @@
 材质：COLOR_0 顶点固有色（albedo，光照由引擎按 NORMAL 计算）+ 白色 baseColorFactor。
 属性：POSITION / NORMAL（面法线）/ TEXCOORD_0（三平面投影）/ COLOR_0。
 动画：每节点的 rx/ry/rz 合并为单条 quaternion rotation channel（glTF 同 path 不允许多 channel）。
+
+校验统一走 GLBError + _require（不用 assert）：`python -O` 不会把门禁阉割成空函数。
 """
+import hashlib
 import json
 import math
 import struct
 
-from .model import _lerp_keys, anim_duration, euler_to_quat
+from . import geom
+from .model import _lerp_keys, anim_extras, euler_to_quat
 
 CHUNK_JSON = 0x4E4F534A
 CHUNK_BIN = 0x004E4942
+
+# glTF 规范魔法数（写名字比写数字可读）
+TARGET_ARRAY_BUFFER = 34962
+TARGET_ELEMENT_ARRAY_BUFFER = 34963
+COMPONENT_FLOAT = 5126
+COMPONENT_UNSIGNED_SHORT = 5123
+MODE_TRIANGLES = 4
+UINT16_MAX = 65535
+COMPONENT_SIZE = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
+TYPE_COMPONENTS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
 
 # 三平面 UV：1 单位（米）对应的 UV 平铺数
 UV_SCALE = 0.5
 
 
-def _face_normal(w):
-    """Newell 法求面法线（未归一化），w 为面顶点列表。"""
-    nx = ny = nz = 0.0
-    for i in range(len(w)):
-        p, q = w[i], w[(i + 1) % len(w)]
-        nx += (p[1] - q[1]) * (p[2] + q[2])
-        ny += (p[2] - q[2]) * (p[0] + q[0])
-        nz += (p[0] - q[0]) * (p[1] + q[1])
-    return nx, ny, nz
+class GLBError(ValueError):
+    """GLB 构建/校验失败。"""
+
+
+def _require(cond, msg):
+    if not cond:
+        raise GLBError(msg)
 
 
 def _tri_uv(v, n):
@@ -47,7 +59,7 @@ def _mat_inv(m):
     for col in range(n):
         piv = max(range(col, n), key=lambda r: abs(a[r][col]))
         if abs(a[piv][col]) < 1e-12:
-            raise ValueError("矩阵奇异")
+            raise GLBError("矩阵奇异：节点 scale 含 0，无法烘焙零件")
         a[col], a[piv] = a[piv], a[col]
         d = a[col][col]
         a[col] = [v / d for v in a[col]]
@@ -58,38 +70,21 @@ def _mat_inv(m):
     return [row[n:] for row in a]
 
 
+
 def _build_geom(items, smooth_deg=30.0):
     """items=[(mesh, color, xf)] → weld + auto-smooth 后的 (pos, nrm, uv, col, idx)。
 
-    - tri soup：逐面 fan 三角化、逐面 flat 法线（Newell + 朝外校准）
+    - tri soup：逐面 fan 三角化、逐面 flat 法线（共享内核 geom.iter_faces 已做朝外校准）
     - weld：(量化 pos, 量化 uv, 量化 color) 合并同顶点
     - auto-smooth：同顶点面法线按 smooth_deg 聚簇，簇内平均 → box 角锐利、球面平滑
     """
-    from .model import mat_apply
-
     soup_p, soup_uv, soup_c = [], [], []   # soup 顶点属性
     tris = []                              # (i0, i1, i2) 指向 soup
 
     for mesh, color, xf in items:
-        center = tuple(sum(v[k] for v in mesh.verts) / len(mesh.verts) for k in range(3))
-        if xf is not None:
-            verts = [mat_apply(xf, v) for v in mesh.verts]
-            center = mat_apply(xf, center)
-        else:
-            verts = mesh.verts
         r, g, b = color
         cc = (r / 255.0, g / 255.0, b / 255.0)
-        for face in mesh.faces:
-            w = [verts[i] for i in face]
-            if len(w) < 3:
-                continue
-            nx, ny, nz = _face_normal(w)
-            fc = tuple(sum(v[k] for v in w) / len(w) for k in range(3))
-            outward = tuple(fc[k] - center[k] for k in range(3))
-            if nx * outward[0] + ny * outward[1] + nz * outward[2] < 0:
-                nx, ny, nz = -nx, -ny, -nz
-            ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
-            nrm = (nx / ln, ny / ln, nz / ln)
+        for w, nrm, _fc, _area in geom.iter_faces(mesh, xf):
             base = len(soup_p)
             for v in w:
                 soup_p.append(v)
@@ -189,7 +184,8 @@ def _build_geom(items, smooth_deg=30.0):
         out_idx.extend((key_to_out[(a, vf_cluster[(a, fi)])],
                         key_to_out[(b, vf_cluster[(b, fi)])],
                         key_to_out[(c, vf_cluster[(c, fi)])]))
-    assert len(out_p) < 65535, f"weld 后顶点 {len(out_p)} 超 uint16 上限"
+    _require(len(out_p) < UINT16_MAX,
+             f"weld 后顶点 {len(out_p)} 超 uint16 上限（{UINT16_MAX}）")
     return out_p, out_n, out_uv, out_c, out_idx
 
 
@@ -241,14 +237,37 @@ def _bake_parts(unit):
     return assigned
 
 
+def _check_unique_names(names, unit_name="?"):
+    """节点名唯一性硬校验：重名会让动画 channel / find() / parent 映射静默错绑。"""
+    seen = {}
+    for name in names:
+        seen[name] = seen.get(name, 0) + 1
+    dupes = sorted(name for name, cnt in seen.items() if cnt > 1)
+    _require(not dupes, f"{unit_name}: 节点名重复 {dupes[:5]}（动画会绑错节点）")
+
+
+def _primitive_key(blobs, shiny):
+    """几何字节的摘要键：碰撞概率 2^-128，比把几十 KB 字节串直接当 dict key 省内存。"""
+    h = hashlib.blake2b(digest_size=16)
+    for blob in blobs:
+        h.update(blob)
+    return h.digest() + bytes([1 if shiny else 0])
+
+
 def build_glb(unit) -> bytes:
     nodes = unit.nodes()
+    _check_unique_names([n.name for n in nodes], unit.name)
     index_of = {n.name: i for i, n in enumerate(nodes)}
 
     bin_data = bytearray()
     views, accessors, gl_nodes, gl_meshes = [], [], [], []
 
     def add_view(data, target=None):
+        # glTF 要求 accessor 的 byteOffset（含 bufferView 偏移）按 componentType 对齐；
+        # 这里统一 4 字节对齐，索引视图 (uint16 × 奇数) 也不会把后续 float 视图顶歪。
+        pad = -len(bin_data) % 4
+        if pad:
+            bin_data.extend(b"\0" * pad)
         views.append({"buffer": 0, "byteOffset": len(bin_data), "byteLength": len(data),
                       **({"target": target} if target else {})})
         bin_data.extend(data)
@@ -272,33 +291,37 @@ def build_glb(unit) -> bytes:
     def emit_primitive(entries):
         """entries: [(mesh, color, shiny, xf)] → glTF primitive（accessor 级共享）。
 
-        缓存键含全部属性字节：同形不同色/UV/法线的几何不会错误共享。
+        缓存键是全部属性字节的 blake2b 摘要：同形不同色/UV/法线的几何不会错误共享。
+        属性字节只 pack 一次，miss 时直接复用（旧实现 miss 分支又 pack 一遍）。
         """
+        shiny = entries[0][2]
         pos, nrm, uv, col, idx = _build_geom([(m, c, xf) for m, c, _s, xf in entries])
-        pmin = [min(p[i] for p in pos) for i in range(3)]
-        pmax = [max(p[i] for p in pos) for i in range(3)]
-        key = (struct.pack(f"<{len(pos) * 3}f", *[c for p in pos for c in p]),
-               struct.pack(f"<{len(nrm) * 3}f", *[c for p in nrm for c in p]),
-               struct.pack(f"<{len(uv) * 2}f", *[c for p in uv for c in p]),
-               struct.pack(f"<{len(col) * 3}f", *[c for rgb in col for c in rgb]),
-               struct.pack(f"<{len(idx)}H", *idx),
-               entries[0][2])
+        blobs = (
+            struct.pack(f"<{len(pos) * 3}f", *[c for p in pos for c in p]),
+            struct.pack(f"<{len(nrm) * 3}f", *[c for p in nrm for c in p]),
+            struct.pack(f"<{len(uv) * 2}f", *[c for p in uv for c in p]),
+            struct.pack(f"<{len(col) * 3}f", *[c for rgb in col for c in rgb]),
+            struct.pack(f"<{len(idx)}H", *idx),
+        )
+        key = _primitive_key(blobs, shiny)
         if key in prim_cache:
             return prim_cache[key]
-        v_pos = add_view(struct.pack(f"<{len(pos) * 3}f", *[c for p in pos for c in p]), 34962)
-        v_nrm = add_view(struct.pack(f"<{len(nrm) * 3}f", *[c for p in nrm for c in p]), 34962)
-        v_uv = add_view(struct.pack(f"<{len(uv) * 2}f", *[c for p in uv for c in p]), 34962)
-        v_col = add_view(struct.pack(f"<{len(col) * 3}f", *[c for rgb in col for c in rgb]), 34962)
-        v_idx = add_view(struct.pack(f"<{len(idx)}H", *idx), 34963)
-        a_pos = add_accessor(v_pos, len(pos), 5126, "VEC3", pmin, pmax)
-        a_nrm = add_accessor(v_nrm, len(nrm), 5126, "VEC3")
-        a_uv = add_accessor(v_uv, len(uv), 5126, "VEC2")
-        a_col = add_accessor(v_col, len(col), 5126, "VEC3")
-        a_idx = add_accessor(v_idx, len(idx), 5123, "SCALAR")
+        pmin = [min(p[i] for p in pos) for i in range(3)]
+        pmax = [max(p[i] for p in pos) for i in range(3)]
+        v_pos = add_view(blobs[0], TARGET_ARRAY_BUFFER)
+        v_nrm = add_view(blobs[1], TARGET_ARRAY_BUFFER)
+        v_uv = add_view(blobs[2], TARGET_ARRAY_BUFFER)
+        v_col = add_view(blobs[3], TARGET_ARRAY_BUFFER)
+        v_idx = add_view(blobs[4], TARGET_ELEMENT_ARRAY_BUFFER)
+        a_pos = add_accessor(v_pos, len(pos), COMPONENT_FLOAT, "VEC3", pmin, pmax)
+        a_nrm = add_accessor(v_nrm, len(nrm), COMPONENT_FLOAT, "VEC3")
+        a_uv = add_accessor(v_uv, len(uv), COMPONENT_FLOAT, "VEC2")
+        a_col = add_accessor(v_col, len(col), COMPONENT_FLOAT, "VEC3")
+        a_idx = add_accessor(v_idx, len(idx), COMPONENT_UNSIGNED_SHORT, "SCALAR")
         prim = {
             "attributes": {"POSITION": a_pos, "NORMAL": a_nrm,
                            "TEXCOORD_0": a_uv, "COLOR_0": a_col},
-            "indices": a_idx, "material": 1 if entries[0][2] else 0, "mode": 4,
+            "indices": a_idx, "material": 1 if shiny else 0, "mode": MODE_TRIANGLES,
         }
         prim_cache[key] = prim
         return prim
@@ -341,7 +364,9 @@ def build_glb(unit) -> bytes:
             continue
         channels, samplers = [], []
         for node_name, props in spec.items():
-            node = unit.find(node_name)
+            _require(node_name in index_of,
+                     f"{unit.name}: 动画 {anim_name} 引用了不存在的节点 {node_name!r}")
+            node = nodes[index_of[node_name]]
             rot_props = {p: keys for p, keys in props.items() if p in ("rx", "ry", "rz")}
             loc_props = {p: keys for p, keys in props.items() if p in ("tx", "ty", "tz")}
             scl_props = {p: keys for p, keys in props.items()
@@ -353,7 +378,7 @@ def build_glb(unit) -> bytes:
 
             def _pack_times(times):
                 v_time = add_view(struct.pack(f"<{len(times)}f", *times))
-                return add_accessor(v_time, len(times), 5126, "SCALAR",
+                return add_accessor(v_time, len(times), COMPONENT_FLOAT, "SCALAR",
                                     [times[0]], [times[-1]])
 
             # --- rotation：合成 euler → 单条 quat channel ---
@@ -369,7 +394,7 @@ def build_glb(unit) -> bytes:
                          _axis_val("ry", t, node.rot[1]),
                          _axis_val("rz", t, node.rot[2]))
                     quats.extend(euler_to_quat(e))
-                a_out = _pack(quats, 5126, "VEC4", len(times))
+                a_out = _pack(quats, COMPONENT_FLOAT, "VEC4", len(times))
                 samplers.append({"input": _pack_times(times), "output": a_out,
                                  "interpolation": "LINEAR"})
                 channels.append({"sampler": len(samplers) - 1,
@@ -387,7 +412,7 @@ def build_glb(unit) -> bytes:
                     flat.extend((_axis_val("tx", t, node.pos[0]),
                                  _axis_val("ty", t, node.pos[1]),
                                  _axis_val("tz", t, node.pos[2])))
-                a_out = _pack(flat, 5126, "VEC3", len(times))
+                a_out = _pack(flat, COMPONENT_FLOAT, "VEC3", len(times))
                 samplers.append({"input": _pack_times(times), "output": a_out,
                                  "interpolation": "LINEAR"})
                 channels.append({"sampler": len(samplers) - 1,
@@ -409,22 +434,17 @@ def build_glb(unit) -> bytes:
                         flat.extend((_axis_val("sx", t, node.scale[0]),
                                      _axis_val("sy", t, node.scale[1]),
                                      _axis_val("sz", t, node.scale[2])))
-                a_out = _pack(flat, 5126, "VEC3", len(times))
+                a_out = _pack(flat, COMPONENT_FLOAT, "VEC3", len(times))
                 samplers.append({"input": _pack_times(times), "output": a_out,
                                  "interpolation": "LINEAR"})
                 channels.append({"sampler": len(samplers) - 1,
                                  "target": {"node": index_of[node_name], "path": "scale"}})
 
-        extras = {"duration": anim_duration(spec),
-                  "loop": anim_name in ("Idle", "Walk", "Move")}
-        cd = (unit.meta or {}).get("walkCycleDistance")
-        if anim_name == "Walk" and cd:
-            extras["cycleDistance"] = cd
         gl_anims.append({
             "name": anim_name,
             "channels": channels,
             "samplers": samplers,
-            "extras": extras,
+            "extras": anim_extras(unit, anim_name, spec),
         })
 
     root = {
@@ -465,39 +485,94 @@ def build_glb(unit) -> bytes:
             + struct.pack("<II", len(bin_bytes), CHUNK_BIN) + bin_bytes)
 
 
-def verify_glb(glb: bytes, expect_anims=1) -> None:
+def _read_glb(glb: bytes):
+    """拆 GLB 容器并做结构校验，返回 (root_json, bin_chunk)。"""
+    _require(len(glb) >= 20, f"GLB 太短（{len(glb)} 字节）")
     magic, version, total = struct.unpack("<4sII", glb[:12])
-    assert magic == b"glTF" and version == 2 and total == len(glb), "GLB 头非法"
+    _require(magic == b"glTF", f"GLB 头非法：magic={magic!r}")
+    _require(version == 2, f"GLB 版本 {version} != 2")
+    _require(total == len(glb), f"GLB 头长度 {total} != 实际 {len(glb)}")
     jlen, jtype = struct.unpack("<II", glb[12:20])
-    assert jtype == CHUNK_JSON
-    root = json.loads(glb[20:20 + jlen])
+    _require(jtype == CHUNK_JSON, f"首个 chunk 不是 JSON（{jtype:#x}）")
+    _require(20 + jlen <= len(glb), "JSON chunk 越界")
+    try:
+        root = json.loads(glb[20:20 + jlen])
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise GLBError(f"JSON chunk 解析失败：{e}") from e
     off = 20 + jlen
+    _require(off + 8 <= len(glb), "缺 BIN chunk 头")
     blen, btype = struct.unpack("<II", glb[off:off + 8])
-    assert btype == CHUNK_BIN
-    bin_chunk = glb[off + 8:off + 8 + blen]
-    assert root["buffers"][0]["byteLength"] <= len(bin_chunk)
-    for bv in root["bufferViews"]:
-        assert bv["byteOffset"] + bv["byteLength"] <= len(bin_chunk), "bufferView 越界"
-    for a in root["accessors"]:
+    _require(btype == CHUNK_BIN, f"第二个 chunk 不是 BIN（{btype:#x}）")
+    _require(off + 8 + blen <= len(glb), "BIN chunk 越界")
+    return root, glb[off + 8:off + 8 + blen]
+
+
+def verify_glb(glb: bytes, expect_anims: int = 1) -> None:
+    """GLB 门禁：结构、访问器边界、对齐、命名唯一、动画 channel 合法性。
+
+    失败一律 raise GLBError（不是 assert）——`python -O` 不能把门禁阉割掉。
+    """
+    root, bin_chunk = _read_glb(glb)
+
+    _require(root.get("buffers"), "缺 buffers")
+    _require(root["buffers"][0]["byteLength"] <= len(bin_chunk),
+             "buffer byteLength 超出 BIN chunk")
+
+    for i, bv in enumerate(root.get("bufferViews", [])):
+        _require(bv["byteOffset"] % 4 == 0, f"bufferView[{i}] 未 4 字节对齐")
+        _require(bv["byteOffset"] + bv["byteLength"] <= len(bin_chunk),
+                 f"bufferView[{i}] 越界")
+
+    for i, a in enumerate(root.get("accessors", [])):
+        _require(a["bufferView"] < len(root["bufferViews"]), f"accessor[{i}] bufferView 越界")
         bv = root["bufferViews"][a["bufferView"]]
-        comp = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}[a["componentType"]]
-        ncomp = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[a["type"]]
-        assert a["byteOffset"] + a["count"] * comp * ncomp <= bv["byteLength"], "accessor 越界"
-    pos_acc = {p["attributes"]["POSITION"] for m in root["meshes"] for p in m["primitives"]}
+        _require(a["componentType"] in COMPONENT_SIZE, f"accessor[{i}] 未知 componentType")
+        _require(a["type"] in TYPE_COMPONENTS, f"accessor[{i}] 未知 type")
+        comp = COMPONENT_SIZE[a["componentType"]]
+        ncomp = TYPE_COMPONENTS[a["type"]]
+        _require((bv["byteOffset"] + a.get("byteOffset", 0)) % comp == 0,
+                 f"accessor[{i}] 未按 componentType 对齐")
+        _require(a.get("byteOffset", 0) + a["count"] * comp * ncomp <= bv["byteLength"],
+                 f"accessor[{i}] 越界")
+
+    nodes = root.get("nodes", [])
+    _check_unique_names([n.get("name", "") for n in nodes], "GLB")
+    for i, n in enumerate(nodes):
+        for c in n.get("children", []):
+            _require(0 <= c < len(nodes), f"node[{i}] 的 child {c} 越界")
+    for si, scene in enumerate(root.get("scenes", [])):
+        for ni in scene.get("nodes", []):
+            _require(0 <= ni < len(nodes), f"scene[{si}] 引用越界节点 {ni}")
+
+    pos_acc = {p["attributes"]["POSITION"] for m in root.get("meshes", [])
+               for p in m["primitives"]}
     for i in pos_acc:
+        _require(i < len(root["accessors"]), f"POSITION accessor {i} 越界")
         a = root["accessors"][i]
-        assert "min" in a and "max" in a, "POSITION accessor 缺少 min/max"
-    # P0-1：必须导出 NORMAL / TEXCOORD_0（引擎着色与贴图依赖）
-    for m in root["meshes"]:
+        _require("min" in a and "max" in a, f"POSITION accessor {i} 缺少 min/max")
+    # NORMAL / TEXCOORD_0 必须导出（引擎着色与贴图依赖）
+    for m in root.get("meshes", []):
         for p in m["primitives"]:
             attrs = p["attributes"]
-            assert "NORMAL" in attrs, f"primitive 缺 NORMAL（{m.get('name')}）"
-            assert "TEXCOORD_0" in attrs, f"primitive 缺 TEXCOORD_0（{m.get('name')}）"
-    # P0-3：同节点同 path 不允许多条 channel（glTF 规范）
-    for a in root["animations"]:
+            _require("NORMAL" in attrs, f"primitive 缺 NORMAL（{m.get('name')}）")
+            _require("TEXCOORD_0" in attrs, f"primitive 缺 TEXCOORD_0（{m.get('name')}）")
+
+    anims = root.get("animations", [])
+    for a in anims:
+        _require(a.get("channels"), f"动画 {a.get('name')} 空 channels")
         seen = set()
         for c in a["channels"]:
-            key = (c["target"]["node"], c["target"]["path"])
-            assert key not in seen, f"动画 {a['name']} 同节点同 path 重复 channel: {key}"
+            tgt = c["target"]
+            _require(0 <= tgt["node"] < len(nodes),
+                     f"动画 {a.get('name')} 的 channel 指向越界节点 {tgt['node']}")
+            _require(tgt["path"] in ("translation", "rotation", "scale"),
+                     f"动画 {a.get('name')} 的 path 非法：{tgt['path']}")
+            key = (tgt["node"], tgt["path"])
+            _require(key not in seen,
+                     f"动画 {a.get('name')} 同节点同 path 重复 channel：{key}")
             seen.add(key)
-    assert len(root["animations"]) == expect_anims, f"动画数 {len(root['animations'])} != {expect_anims}"
+            _require(0 <= c["sampler"] < len(a["samplers"]),
+                     f"动画 {a.get('name')} 的 channel sampler 越界")
+    _require(len(anims) == expect_anims,
+             f"动画数 {len(anims)} != 期望 {expect_anims}")
+

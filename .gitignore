@@ -1,0 +1,22 @@
+# —— Python ——
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.mypy_cache/
+
+# —— 本地临时工作目录 ——
+.work/
+.tools/
+node_modules/
+package-lock.json
+
+# —— 历史冒烟/验收残留：不是产物，禁止再入库 ——
+generated/smoke/
+generated/smoke_out/
+generated/smoke_sheet.png
+generated/verify/
+generated/samples/

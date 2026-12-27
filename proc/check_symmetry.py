@@ -4,10 +4,13 @@
   python -m proc.check_symmetry            # 全部
   python -m proc.check_symmetry ra2_soviet_squid
 """
+import logging
 import sys
 
 from .model import mat_apply, mat_identity, mat_mul, mat_trs
 from .ra2_units import RA2_BUILDERS
+
+log = logging.getLogger("proc.check_symmetry")
 
 GRID = 50.0  # 0.02 格量化
 
@@ -75,8 +78,9 @@ def check(unit):
     return len(keys), len(bad), bad[:6]
 
 
-def main():
-    names = sys.argv[1:] or sorted(RA2_BUILDERS)
+def main(argv=None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    names = (argv if argv is not None else sys.argv[1:]) or sorted(RA2_BUILDERS)
     total = asym = 0
     for name in names:
         unit = RA2_BUILDERS[name]()
@@ -90,8 +94,8 @@ def main():
             flag, note = "ASYM", ""
             asym += 1
         locs = "; ".join(f"({x:.2f},{y:.2f},{z:.2f})" for x, y, z in sample)
-        print(f"[{flag}] {name:36s} verts={n:5d} unmirrored={bad:4d}  {locs}{note}")
-    print(f"--- {asym}/{total} 个单位存在非预期 z 不对称（白名单单侧件除外）")
+        log.info("[%s] %-36s verts=%5d unmirrored=%4d  %s%s", flag, name, n, bad, locs, note)
+    log.info("--- %d/%d 个单位存在非预期 z 不对称（白名单单侧件除外）", asym, total)
     return 1 if asym else 0
 
 

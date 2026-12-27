@@ -1,0 +1,34 @@
+# 测试（零第三方依赖，unittest 版）
+
+```powershell
+# 标准库即可跑（无需安装任何东西）
+python -m unittest discover -s tests -t .
+
+# 也兼容 pytest（可选安装：pip install -e ".[dev]"）
+pytest
+```
+
+测试分四层，全部秒级到十几秒：
+
+| 文件 | 覆盖 | 对应审查项 |
+|---|---|---|
+| `test_model.py` | `mat_trs` 与 `euler_to_quat` 同构、`_lerp_keys` clamp、`anim_extras` 单源 | P1-2 |
+| `test_geom.py` | 8 原语的闭合性 / 朝外法线、`mirrored_z`、共享内核 `iter_faces` | P1-1 |
+| `test_assets.py` | 59 个 RA2 单位的三轨 / Walk 0.7s / meta 合法 / 节点名唯一 / 类型覆盖 | P0-3、P0-5 |
+| `test_glb.py` | 全部 GLB 门禁、4 字节对齐、名字唯一、`-O` 下门禁仍 raise、golden 哈希 | P0-1、P0-2、P0-4 |
+| `test_render.py` | 方向数校验、共享 lock（只调 1 次）、世界坐标复用、RGB bleed 逐位等价 | P1-5、P1-6 |
+| `test_pipeline.py` | 注册表隔离、meta 与 GLB extras 同源、CLI 端到端、legacy 隔离 | P1-2、P1-4 |
+
+## golden 哈希怎么更新
+
+`tests/golden/glb_sha256.json` 是 59 个单位 GLB 的二进制回归基线。**只有在几何/动画确实
+需要变化时**才更新，并且要在提交信息里说明原因：
+
+```powershell
+python -m proc.build_ra2   # 先确认产物能重新生成
+python -c "import json,hashlib; from pathlib import Path; from proc.ra2_units import RA2_BUILDERS; from proc.glb import build_glb; p=Path('tests/golden/glb_sha256.json'); p.write_text(json.dumps({n: hashlib.sha256(build_glb(RA2_BUILDERS[n]())).hexdigest() for n in sorted(RA2_BUILDERS)}, indent=2, sort_keys=True)+'\n', encoding='utf-8')"
+python -m unittest tests.test_glb -v   # 确认新基线全绿
+```
+
+如果只是渲染侧改动（`render.py`），GLB golden 不应变化；如果 GLB 哈希变了，先看
+`tests/test_glb.py::test_golden_hashes_match` 的失败项，再决定是修代码还是更新基线。

@@ -1,0 +1,28 @@
+# 程序化 RTS 资产管线：模型 → 顶点色 GLB + 多方向 sprite
+# 安装：pip install -e .        （运行测试再加 -e ".[dev]" 装 pytest）
+# 运行：python -m proc.main / python -m proc.build_ra2 / python -m proc.check_symmetry
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "redelert-assets"
+version = "2.0.0"
+description = "程序化 RTS 单位资产管线：顶点色 GLB（节点动画）+ 4/8/16/32/64 方向 sprite"
+readme = "proc/docs/README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["proc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

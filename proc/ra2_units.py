@@ -4,16 +4,19 @@
 节点树 + Idle/Walk/Fire 动画。照片只作造型参照（轮廓、部件、配色），不做像素贴图。
 坐标：+x 前方，y 高度，z 左右；单位格≈1米。
 
-RTS 接入规范（_finalize 统一保证）：
+RTS 接入规范（rts.finalize 统一保证，见 proc/rts.py）：
   - 动画片固定三轨：Idle / Walk / Fire
   - 车轮节点名 wheel_*（wheel_l0…/wheel_r0…/wheel_idler_l/…）
   - 炮塔节点名 turret，炮管 barrel / barrel1 / barrel-1
   - 步兵分部件 leg_l/leg_r/arm_l/arm_r，狗 leg_fl/fr/bl/br
+  - 类型推断不准时在出口显式传 unit_type=（不要再往关键词表塞字符串）
 """
 import math
+from dataclasses import dataclass
 
 from . import geom
-from .model import Node, Unit
+from .model import Node
+from .rts import finalize
 from .units import _c, _put
 
 
@@ -68,92 +71,20 @@ def _turret_idle(bob_node="hull", extra=None):
     return d
 
 
-def _fire_auto(root):
-    """按节点名自动生成 Fire：炮管后坐 / 炮塔震动 / 步兵手臂后坐 / 狗扑咬 / 整体震动。"""
-    names = [n.name for n in root.walk()]
-    fire = {}
-    barrels = [n for n in names if n == "barrel" or n.startswith("barrel")]
-    for b in barrels:
-        fire[b] = {
-            "tx": [(0, 0), (0.07, -0.16), (0.28, 0)],
-            "rz": [(0, 0), (0.07, 3.0), (0.28, 0)],
-        }
-    if "turret" in names:
-        fire["turret"] = {"ry": [(0, 0), (0.09, 2.5), (0.3, 0)]}
-    if "arm_r" in names:                      # 步兵右臂（持枪）后坐
-        fire["arm_r"] = {"rx": [(0, 0), (0.08, -14), (0.3, 0)]}
-        fire[root.name] = {"ty": [(0, 0), (0.08, -0.015), (0.28, 0)]}
-    if "leg_fl" in names:                     # 狗：前扑
-        fire["body"] = {"tx": [(0, 0), (0.1, 0.14), (0.32, 0)]}
-        for ln in ("leg_fl", "leg_fr"):
-            if ln in names:
-                fire[ln] = {"rx": [(0, 0), (0.1, -25), (0.3, 0)]}
-    if "rail" in names:                       # V3 发射轨抬起
-        fire["rail"] = {"rz": [(0, -12), (0.14, -24), (0.4, -12)]}
-    if "drill" in names:                      # 武装采矿车钻头加速
-        fire["drill"] = {"rx": [(0, 0), (0.25, 360), (0.5, 720)]}
-    if not fire:
-        fire[root.name] = {
-            "rx": [(0, 0), (0.08, 1.5), (0.3, 0)],
-            "ty": [(0, 0), (0.1, -0.02), (0.3, 0)],
-        }
-    return fire
-
-
-def _normalize_walk(spec, target=0.7):
-    """把 Walk 全部通道等比缩放到 target 秒/循环（相位关系不变），防滑步。"""
-    dur = max((keys[-1][0] for props in spec.values() for keys in props.values()), default=0.0)
-    if dur <= 0:
-        return spec
-    k = target / dur
-    return {node: {p: [(t * k, v) for t, v in keys] for p, keys in props.items()}
-            for node, props in spec.items()}
-
-
-# 参考移速（格/秒）与 Walk 每循环位移（格）——引擎按 speed/(cycleDistance/duration) 缩放播放
-_SPEED = {"infantry": 1.4, "dog": 3.6, "tracked": 3.2, "wheeled": 3.8,
-          "air": 9.0, "sea": 2.6, "building": 0.0}
-_CYCLE = {"infantry": 1.10, "dog": 1.50, "tracked": 1.26, "wheeled": 1.88}
-
-
-def _infer_meta(name, root, anims):
-    """按节点名推断 unitType 并填 RTS 元数据（speed/walkCycleDistance）。"""
-    names = {n.name for n in root.walk()}
-    if "leg_fl" in names:
-        t = "dog"
-    elif "leg_l" in names:
-        t = "infantry"
-    elif any(n.startswith("wheel_idler") for n in names):
-        t = "tracked"
-    elif any(n.startswith("wheel") for n in names):
-        t = "wheeled"
-    elif "rotor" in names or any(k in name for k in
-                                 ("black_eagle", "harrier", "mig", "kirov", "nighthawk")):
-        t = "air"
-    elif any(k in name for k in ("sub", "dreadnought", "carrier", "destroyer", "sea_scorpion")):
-        t = "sea"
-    else:
-        t = "building"
-    meta = {"unitType": t, "speed": _SPEED.get(t, 0.0)}
-    if anims.get("Walk") and t in _CYCLE:
-        meta["walkCycleDistance"] = _CYCLE[t]
-    return meta
-
-
-def _finalize(name, root, anims):
-    """统一 RTS 规范：动画三轨 Idle/Walk/Fire（Move 自动改名 Walk，缺 Fire 自动补）+ meta。"""
-    a = {k: dict(v) for k, v in anims.items()}
-    if "Move" in a:
-        a["Walk"] = a.pop("Move")
-    a.setdefault("Walk", {})
-    a.setdefault("Fire", _fire_auto(root))
-    if a["Walk"]:
-        a["Walk"] = _normalize_walk(a["Walk"])
-    return Unit(name, root, a, meta=_infer_meta(name, root, a))
+# 履带底盘的基准面（集中在这里，调用方不再抄 0.72 / 0.18 / 0.52 这些数字）
+_HULL_CENTER_Y = 0.72
+_TRACK_TOP_Y = 0.62
+_TRACK_BOTTOM_Y = 0.02
+_TRACK_END_Y = 0.26
+_SKIRT_Y = 0.52
+_SKIRT_OUTSET = 0.18
+_SKIRT_THICKNESS = 0.035
+_WHEEL_RADIUS = 0.2
+_IDLER_Y = 0.42
 
 
 # ========================= 通用零件 =========================
-def _wheel_row(root, side, xs, z, r=0.2, thick=0.3, tire=TIRE, hub=A_DARK, spoke=True):
+def _wheel_row(root, side, xs, z, r=_WHEEL_RADIUS, thick=0.3, tire=TIRE, hub=A_DARK, spoke=True):
     """side='l'|'r'，生成 wheel_l0… / wheel_r0…（RTS 规范 wheel_* 前缀）。
 
     所有轮 mesh 完全一致（辐条相位移到节点 rot），GLB 侧 primitive 共享省显存。
@@ -172,11 +103,14 @@ def _wheel_row(root, side, xs, z, r=0.2, thick=0.3, tire=TIRE, hub=A_DARK, spoke
 
 
 def _tracks(root, half_z, length, color=RUBBER):
+    """上下履带段 + 前后竖直包边（y 取履带底盘基准）。"""
     for sgn in (1, -1):
-        _put(root, geom.box((length, 0.07, 0.38)), color, (0, 0.62, sgn * half_z))
-        _put(root, geom.box((length + 0.12, 0.07, 0.38)), color, (0, 0.02, sgn * half_z))
-        _put(root, geom.box((0.07, 0.46, 0.38)), color, (length / 2 + 0.06, 0.26, sgn * half_z))
-        _put(root, geom.box((0.07, 0.46, 0.38)), color, (-length / 2 - 0.06, 0.26, sgn * half_z))
+        _put(root, geom.box((length, 0.07, 0.38)), color, (0, _TRACK_TOP_Y, sgn * half_z))
+        _put(root, geom.box((length + 0.12, 0.07, 0.38)), color, (0, _TRACK_BOTTOM_Y, sgn * half_z))
+        _put(root, geom.box((0.07, 0.46, 0.38)), color,
+             (length / 2 + 0.06, _TRACK_END_Y, sgn * half_z))
+        _put(root, geom.box((0.07, 0.46, 0.38)), color,
+             (-length / 2 - 0.06, _TRACK_END_Y, sgn * half_z))
 
 
 def _wing_pair(root, points, t, color, offset=(0, 0, 0)):
@@ -186,7 +120,8 @@ def _wing_pair(root, points, t, color, offset=(0, 0, 0)):
     _put(root, geom.mirrored_z(w), color)
 
 
-def _turret_node(root, pos=(0.05, 0.96, 0), size=(1.5, 1.3), h=0.5, color=A_BODY):
+def _turret_node(root, pos, size=(1.5, 1.3), h=0.5, color=A_BODY):
+    """炮塔节点：pos 由调用方用 hull.deck_y 推出来，不再记绝对高度。"""
     t = root.add(Node("turret", pos=pos))
     _put(t, geom.frustum(size, (size[0] * 0.82, size[1] * 0.8), h), color, (0, h / 2, 0))
     return t
@@ -200,12 +135,25 @@ def _barrel(parent, length=1.9, r=0.055, color=GUN, pos=(1.3, 0.22, 0)):
     return b
 
 
-def _tracked_hull(length=3.1, width=1.5, h=0.44, body=A_BODY, dark=A_DARK, tread=RUBBER):
-    """车体 + 履带 + 负重轮，返回 (root, wheel_names)。轮节点名 wheel_*。"""
+@dataclass(frozen=True)
+class Hull:
+    """履带底盘返回值：带着"基准面"而不是让 59 个调用方各记一套魔法数。"""
+
+    root: Node
+    wheels: list[str]
+    deck_y: float      # 车体顶面世界 y（放炮塔/上层建筑的基准）
+    half_z: float      # 履带 / 负重轮中心 |z|
+    skirt_z: float     # 侧裙外表面 |z|
+
+
+def _tracked_hull(length=3.1, width=1.5, h=0.44, body=A_BODY, dark=A_DARK, tread=RUBBER) -> Hull:
+    """车体 + 履带 + 负重轮。轮节点名 wheel_*。"""
     root = Node("hull")
-    _put(root, geom.frustum((length, width), (length * 0.88, width * 0.82), h), body, (0, 0.72, 0))
-    _put(root, geom.wedge((0.42, h, width * 0.95)), body, (length * 0.52, 0.72, 0))
-    _put(root, geom.wedge((0.35, h, width * 0.95)), body, (-length * 0.54, 0.72, 0), (0, 180, 0))
+    _put(root, geom.frustum((length, width), (length * 0.88, width * 0.82), h), body,
+         (0, _HULL_CENTER_Y, 0))
+    _put(root, geom.wedge((0.42, h, width * 0.95)), body, (length * 0.52, _HULL_CENTER_Y, 0))
+    _put(root, geom.wedge((0.35, h, width * 0.95)), body, (-length * 0.54, _HULL_CENTER_Y, 0),
+         (0, 180, 0))
     half_z = width * 0.53
     _tracks(root, half_z, length)
     xs = _linspace(-length * 0.38, length * 0.38, 7)
@@ -215,14 +163,17 @@ def _tracked_hull(length=3.1, width=1.5, h=0.44, body=A_BODY, dark=A_DARK, tread
     for sgn, side in ((1, "l"), (-1, "r")):
         for nm, x in (("idler", length * 0.52), ("sprocket", -length * 0.52)):
             full = f"wheel_{nm}_{side}"
-            w = root.add(Node(full, pos=(x, 0.42, sgn * half_z)))
+            w = root.add(Node(full, pos=(x, _IDLER_Y, sgn * half_z)))
             _put(w, geom.cylinder(0.17, 0.34, 10, "z"), tread)
             _put(w, geom.cylinder(0.09, 0.38, 8, "z"), STEEL, shiny=True)
             extra_names.append(full)
     # 侧裙
+    skirt_z = half_z + _SKIRT_OUTSET
     for sgn in (1, -1):
-        _put(root, geom.box((length * 0.98, 0.24, 0.035)), body, (0, 0.52, sgn * (half_z + 0.18)))
-    return root, wl + wr + extra_names
+        _put(root, geom.box((length * 0.98, 0.24, _SKIRT_THICKNESS)), body,
+             (0, _SKIRT_Y, sgn * skirt_z))
+    return Hull(root=root, wheels=wl + wr + extra_names,
+                deck_y=round(_HULL_CENTER_Y + h / 2, 6), half_z=half_z, skirt_z=skirt_z)
 
 
 def _simple_infantry(name, colors, hat=None, gun=True, backpack=False, extra=None):
@@ -276,13 +227,13 @@ def _simple_infantry(name, colors, hat=None, gun=True, backpack=False, extra=Non
             name: {"ty": [(0, 0), (0.08, -0.015), (0.28, 0)]},
         },
     }
-    return _finalize(name, root, anims)
+    return finalize(name, root, anims)
 
 
 # ========================= 各单位 =========================
 def build_ra2_allies_grizzly():
-    root, wheels = _tracked_hull(3.1, 1.5, 0.44, A_BODY, A_DARK)
-    t = _turret_node(root, (0.05, 0.96, 0), (1.5, 1.3), 0.5, A_BODY)
+    hull = _tracked_hull(3.1, 1.5, 0.44, A_BODY, A_DARK)
+    t = _turret_node(hull.root, (0.05, hull.deck_y + 0.02, 0), (1.5, 1.3), 0.5, A_BODY)
     _put(t, geom.wedge((0.55, 0.5, 0.9)), A_BODY, (0.95, 0.25, 0))
     _put(t, geom.box((0.45, 0.36, 1.0)), A_BODY, (-0.95, 0.18, 0))
     _put(t, geom.cylinder(0.16, 0.16, 12, "y"), A_DARK, (-0.25, 0.58, 0.25))
@@ -292,15 +243,15 @@ def build_ra2_allies_grizzly():
     anims = {
         "Idle": _turret_idle("hull", {"barrel": {"rz": [(0, 0), (2, -1.2), (4, 0)]},
                                         "antenna": {"rz": [(0, 0), (1, 4), (2, -3), (3, 2), (4, 0)]}}),
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_allies_grizzly", root, anims)
+    return finalize("ra2_allies_grizzly", hull.root, anims)
 
 
 def build_ra2_allies_artillery():
-    root, wheels = _tracked_hull(3.3, 1.55, 0.5, A_ACC, A_DARK)
+    hull = _tracked_hull(3.3, 1.55, 0.5, A_ACC, A_DARK)
     # 开放式炮架 + 长管
-    t = _turret_node(root, (-0.15, 1.0, 0), (1.35, 1.25), 0.42, A_ACC)
+    t = _turret_node(hull.root, (-0.15, hull.deck_y + 0.03, 0), (1.35, 1.25), 0.42, A_ACC)
     _put(t, geom.box((0.9, 0.32, 1.1)), A_BODY, (0, 0.38, 0))
     b = t.add(Node("barrel", pos=(0.6, 0.42, 0)))
     _put(b, geom.cylinder(0.075, 2.6, 12, "x"), GUN, (1.3, 0, 0), shiny=True)
@@ -308,51 +259,52 @@ def build_ra2_allies_artillery():
     _put(b, geom.box((0.12, 0.16, 0.16)), STEEL, (2.2, 0.12, 0))
     anims = {
         "Idle": _turret_idle("hull", {"barrel": {"rz": [(0, 0), (3, -3), (6, 0)]}}),
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_allies_artillery", root, anims)
+    return finalize("ra2_allies_artillery", hull.root, anims)
 
 
 def build_ra2_allies_tank_destroyer():
-    root, wheels = _tracked_hull(3.2, 1.6, 0.5, A_BODY, A_DARK)
+    hull = _tracked_hull(3.2, 1.6, 0.5, A_BODY, A_DARK)
     # 无炮塔，固定战斗室 + 大炮
-    _put(root, geom.frustum((2.0, 1.45), (1.5, 1.1), 0.62), A_BODY, (0.1, 1.18, 0))
-    _put(root, geom.wedge((0.7, 0.5, 1.2)), A_ACC, (0.95, 1.2, 0))
-    b = root.add(Node("barrel", pos=(1.1, 1.35, 0)))
+    _put(hull.root, geom.frustum((2.0, 1.45), (1.5, 1.1), 0.62), A_BODY,
+         (0.1, hull.deck_y + 0.21, 0))
+    _put(hull.root, geom.wedge((0.7, 0.5, 1.2)), A_ACC, (0.95, hull.deck_y + 0.23, 0))
+    b = hull.root.add(Node("barrel", pos=(1.1, hull.deck_y + 0.38, 0)))
     _put(b, geom.cylinder(0.085, 2.1, 12, "x"), GUN, (1.05, 0, 0), shiny=True)
     _put(b, geom.cylinder(0.12, 0.55, 12, "x"), GUN, (0.25, 0, 0), shiny=True)
     anims = {
         "Idle": {"barrel": {"rz": [(0, 0), (3.5, -2), (7, 0)]}},
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_allies_tank_destroyer", root, anims)
+    return finalize("ra2_allies_tank_destroyer", hull.root, anims)
 
 
 def build_ra2_allies_prism_tank():
-    root, wheels = _tracked_hull(3.0, 1.5, 0.42, WHITE, A_ACC)
-    t = _turret_node(root, (0, 0.94, 0), (1.45, 1.25), 0.46, WHITE)
+    hull = _tracked_hull(3.0, 1.5, 0.42, WHITE, A_ACC)
+    t = _turret_node(hull.root, (0, hull.deck_y + 0.01, 0), (1.45, 1.25), 0.46, WHITE)
     # 棱镜晶体
     _put(t, geom.prism([(-0.22, 0), (0.22, 0), (0, 0.7)], 0.32), CRYSTAL, (0, 0.62, 0), shiny=True)
     _put(t, geom.box((0.5, 0.12, 0.5)), A_BLUE, (0, 0.55, 0))
     _put(t, geom.cylinder(0.05, 0.9, 8, "x"), STEEL, (0.75, 0.35, 0), shiny=True)
     anims = {
         "Idle": _turret_idle("hull"),
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_allies_prism_tank", root, anims)
+    return finalize("ra2_allies_prism_tank", hull.root, anims)
 
 
 def build_ra2_allies_mirage():
-    root, wheels = _tracked_hull(3.0, 1.5, 0.42, A_ACC, A_DARK)
-    t = _turret_node(root, (0, 0.94, 0), (1.4, 1.22), 0.5, A_BODY)
+    hull = _tracked_hull(3.0, 1.5, 0.42, A_ACC, A_DARK)
+    t = _turret_node(hull.root, (0, hull.deck_y + 0.01, 0), (1.4, 1.22), 0.5, A_BODY)
     _put(t, geom.wedge((0.5, 0.42, 0.95)), A_BODY, (0.9, 0.22, 0))
     _barrel(t, 1.75, 0.06)
     _put(t, geom.box((0.35, 0.2, 0.8)), A_DARK, (-0.85, 0.28, 0))
     anims = {
         "Idle": _turret_idle("hull"),
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_allies_mirage", root, anims)
+    return finalize("ra2_allies_mirage", hull.root, anims)
 
 
 def build_ra2_allies_ifv():
@@ -369,23 +321,23 @@ def build_ra2_allies_ifv():
         "Idle": _turret_idle("hull"),
         "Move": {"hull": {"ty": [(0, 0), (0.15, 0.02), (0.3, 0)]}, **_spin_anim(wl + wr)},
     }
-    return _finalize("ra2_allies_ifv", root, anims)
+    return finalize("ra2_allies_ifv", root, anims)
 
 
 def build_ra2_allies_mcv():
-    root, wheels = _tracked_hull(3.6, 1.8, 0.62, A_BODY, A_DARK)
-    _put(root, geom.box((1.6, 0.7, 1.5)), A_ACC, (-0.7, 1.35, 0))
-    _put(root, geom.box((0.8, 0.5, 1.2)), A_BODY, (1.1, 1.25, 0))
-    _put(root, geom.box((0.15, 0.15, 1.3)), STEEL, (1.55, 1.55, 0), shiny=True)
+    hull = _tracked_hull(3.6, 1.8, 0.62, A_BODY, A_DARK)
+    _put(hull.root, geom.box((1.6, 0.7, 1.5)), A_ACC, (-0.7, hull.deck_y + 0.32, 0))
+    _put(hull.root, geom.box((0.8, 0.5, 1.2)), A_BODY, (1.1, hull.deck_y + 0.22, 0))
+    _put(hull.root, geom.box((0.15, 0.15, 1.3)), STEEL, (1.55, hull.deck_y + 0.52, 0), shiny=True)
     # 起重臂
-    arm = root.add(Node("arm", pos=(-1.4, 1.7, 0)))
+    arm = hull.root.add(Node("arm", pos=(-1.4, hull.deck_y + 0.67, 0)))
     _put(arm, geom.box((1.2, 0.12, 0.14)), YELLOW, (0, 0, 0))
     _put(arm, geom.box((0.25, 0.25, 0.25)), STEEL, (-0.7, -0.15, 0), shiny=True)
     anims = {
         "Idle": {"arm": {"rz": [(0, 0), (3, -6), (6, 0)]}},
-        "Move": {"hull": {"ty": [(0, 0), (0.2, 0.02), (0.4, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.2, 0.02), (0.4, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_allies_mcv", root, anims)
+    return finalize("ra2_allies_mcv", hull.root, anims)
 
 
 def build_ra2_allies_chrono_miner():
@@ -403,7 +355,7 @@ def build_ra2_allies_chrono_miner():
         "Idle": {"scoop": {"rz": [(0, 0), (2.5, -8), (5, 0)]}},
         "Move": {"hull": {"ty": [(0, 0), (0.15, 0.02), (0.3, 0)]}, **_spin_anim(wl + wr)},
     }
-    return _finalize("ra2_allies_chrono_miner", root, anims)
+    return finalize("ra2_allies_chrono_miner", root, anims)
 
 
 def build_ra2_allies_repair_vehicle():
@@ -422,7 +374,7 @@ def build_ra2_allies_repair_vehicle():
         "Idle": {"crane": {"ry": [(0, 0), (3, 12), (6, 0)]}},
         "Move": {"hull": {"ty": [(0, 0), (0.15, 0.02), (0.3, 0)]}, **_spin_anim(wl + wr)},
     }
-    return _finalize("ra2_allies_repair_vehicle", root, anims)
+    return finalize("ra2_allies_repair_vehicle", root, anims)
 
 
 def build_ra2_allies_truck():
@@ -438,7 +390,7 @@ def build_ra2_allies_truck():
         "Idle": {},
         "Move": {"hull": {"ty": [(0, 0), (0.15, 0.018), (0.3, 0)]}, **_spin_anim(wl + wr)},
     }
-    return _finalize("ra2_allies_truck", root, anims)
+    return finalize("ra2_allies_truck", root, anims)
 
 
 def build_ra2_allies_carrier():
@@ -456,7 +408,7 @@ def build_ra2_allies_carrier():
         "Idle": {"root": {"ty": [(0, 0), (2.5, 0.03), (5, 0)]}},
         "Move": {"root": {"ty": [(0, 0), (1.2, 0.04), (2.4, 0)]}},
     }
-    return _finalize("ra2_allies_carrier", root, anims)
+    return finalize("ra2_allies_carrier", root, anims)
 
 
 def build_ra2_allies_destroyer():
@@ -473,7 +425,7 @@ def build_ra2_allies_destroyer():
         "Idle": {"root": {"ty": [(0, 0), (2.2, 0.025), (4.4, 0)]}},
         "Move": {"root": {"ty": [(0, 0), (1.1, 0.035), (2.2, 0)]}},
     }
-    return _finalize("ra2_allies_destroyer", root, anims)
+    return finalize("ra2_allies_destroyer", root, anims)
 
 
 def build_ra2_allies_black_eagle():
@@ -495,7 +447,7 @@ def build_ra2_allies_black_eagle():
         "Idle": {"root": {"ty": [(0, 0), (1.5, 0.03), (3, 0)]}},
         "Move": {"root": {"ry": [(0, 0), (0.6, 3), (1.2, 0)]}},
     }
-    return _finalize("ra2_allies_black_eagle", root, anims)
+    return finalize("ra2_allies_black_eagle", root, anims)
 
 
 def build_ra2_allies_harrier():
@@ -513,7 +465,7 @@ def build_ra2_allies_harrier():
         "Idle": {"root": {"ty": [(0, 0), (1.5, 0.025), (3, 0)]}},
         "Move": {"root": {"ry": [(0, 0), (0.8, 2), (1.6, 0)]}},
     }
-    return _finalize("ra2_allies_harrier", root, anims)
+    return finalize("ra2_allies_harrier", root, anims)
 
 
 def build_ra2_allies_nighthawk():
@@ -534,7 +486,7 @@ def build_ra2_allies_nighthawk():
         "Idle": {"rotor": {"ry": [(0, 0), (0.35, 180), (0.7, 360)]}, "body": {"ty": [(0, 0), (1.4, 0.03), (2.8, 0)]}},
         "Move": {"rotor": {"ry": [(0, 0), (0.25, 180), (0.5, 360)]}, "body": {"ty": [(0, 0), (0.8, 0.03), (1.6, 0)]}},
     }
-    return _finalize("ra2_allies_nighthawk", root, anims)
+    return finalize("ra2_allies_nighthawk", root, anims)
 
 
 def build_ra2_soviet_kirov():
@@ -557,7 +509,7 @@ def build_ra2_soviet_kirov():
         "Idle": {"body": {"ty": [(0, 0), (2.8, 0.05), (5.6, 0)]}},
         "Move": {"body": {"ty": [(0, 0), (1.4, 0.07), (2.8, 0)]}},
     }
-    return _finalize("ra2_soviet_kirov", root, anims)
+    return finalize("ra2_soviet_kirov", root, anims)
 
 
 def build_ra2_soviet_mig():
@@ -576,25 +528,25 @@ def build_ra2_soviet_mig():
         "Idle": {"root": {"ty": [(0, 0), (1.5, 0.025), (3, 0)]}},
         "Move": {"root": {"ry": [(0, 0), (0.8, 2), (1.6, 0)]}},
     }
-    return _finalize("ra2_soviet_mig", root, anims)
+    return finalize("ra2_soviet_mig", root, anims)
 
 
 def build_ra2_soviet_rhino():
-    root, wheels = _tracked_hull(3.35, 1.62, 0.5, S_BODY, S_DARK)
-    t = _turret_node(root, (0.1, 1.0, 0), (1.65, 1.4), 0.55, S_BODY)
+    hull = _tracked_hull(3.35, 1.62, 0.5, S_BODY, S_DARK)
+    t = _turret_node(hull.root, (0.1, hull.deck_y + 0.03, 0), (1.65, 1.4), 0.55, S_BODY)
     _put(t, geom.wedge((0.6, 0.5, 1.0)), S_BODY, (1.05, 0.25, 0))
     _put(t, geom.box((0.5, 0.38, 1.1)), S_BODY, (-1.0, 0.2, 0))
     _barrel(t, 2.1, 0.065)
     anims = {
         "Idle": _turret_idle("hull", {"barrel": {"rz": [(0, 0), (2.5, -1.5), (5, 0)]}}),
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_rhino", root, anims)
+    return finalize("ra2_soviet_rhino", hull.root, anims)
 
 
 def build_ra2_soviet_apocalypse():
-    root, wheels = _tracked_hull(3.6, 1.85, 0.58, S_BODY, S_DARK)
-    t = _turret_node(root, (0.1, 1.1, 0), (1.85, 1.55), 0.62, S_BODY)
+    hull = _tracked_hull(3.6, 1.85, 0.58, S_BODY, S_DARK)
+    t = _turret_node(hull.root, (0.1, hull.deck_y + 0.09, 0), (1.85, 1.55), 0.62, S_BODY)
     _put(t, geom.box((0.7, 0.5, 1.3)), S_ACC, (-1.15, 0.25, 0))
     for sgn in (1, -1):
         b = t.add(Node(f"barrel{sgn}", pos=(1.25, 0.35, sgn * 0.22)))
@@ -603,49 +555,49 @@ def build_ra2_soviet_apocalypse():
     anims = {
         "Idle": _turret_idle("hull", {"barrel1": {"rz": [(0, 0), (3, -1.2), (6, 0)]},
                                  "barrel-1": {"rz": [(0, 0), (3, -1.2), (6, 0)]}}),
-        "Move": {"hull": {"ty": [(0, 0), (0.2, 0.028), (0.4, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.2, 0.028), (0.4, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_apocalypse", root, anims)
+    return finalize("ra2_soviet_apocalypse", hull.root, anims)
 
 
 def build_ra2_soviet_tesla_tank():
-    root, wheels = _tracked_hull(3.0, 1.5, 0.42, S_BODY, S_DARK)
-    t = _turret_node(root, (0, 0.94, 0), (1.35, 1.2), 0.42, S_ACC)
+    hull = _tracked_hull(3.0, 1.5, 0.42, S_BODY, S_DARK)
+    t = _turret_node(hull.root, (0, hull.deck_y + 0.01, 0), (1.35, 1.2), 0.42, S_ACC)
     _put(t, geom.cylinder(0.045, 1.55, 8, "y"), STEEL, (0, 1.15, 0), shiny=True)
     _put(t, geom.uv_sphere(0.16, 10, 7), CRYSTAL, (0, 1.95, 0), shiny=True)
     for sgn in (1, -1):
         _put(t, geom.cylinder(0.035, 0.7, 8, "y"), STEEL, (0, 1.0, sgn * 0.35), shiny=True)
     anims = {
         "Idle": _turret_idle("hull"),
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_tesla_tank", root, anims)
+    return finalize("ra2_soviet_tesla_tank", hull.root, anims)
 
 
 def build_ra2_soviet_v3_launcher():
-    root, wheels = _tracked_hull(3.3, 1.55, 0.48, S_BODY, S_DARK)
-    _put(root, geom.box((1.3, 0.4, 1.35)), S_ACC, (-0.5, 1.2, 0))
-    rail = root.add(Node("rail", pos=(0.25, 1.35, 0)))
+    hull = _tracked_hull(3.3, 1.55, 0.48, S_BODY, S_DARK)
+    _put(hull.root, geom.box((1.3, 0.4, 1.35)), S_ACC, (-0.5, hull.deck_y + 0.24, 0))
+    rail = hull.root.add(Node("rail", pos=(0.25, hull.deck_y + 0.39, 0)))
     _put(rail, geom.box((2.3, 0.12, 0.85)), S_DARK, (0, 0, 0), (0, 0, -12))
     _put(rail, geom.cylinder(0.14, 2.1, 12, "x"), S_RED, (0, 0.18, 0), (0, 0, -12), shiny=True)
     _put(rail, geom.cylinder(0.18, 0.35, 12, "x"), STEEL, (1.05, 0.42, 0), (0, 0, -12), shiny=True)
     anims = {
         "Idle": {"rail": {"rz": [(0, -12), (3, -20), (6, -12)]}},
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.022), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.022), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_v3_launcher", root, anims)
+    return finalize("ra2_soviet_v3_launcher", hull.root, anims)
 
 
 def build_ra2_soviet_flak_track():
-    root, wheels = _tracked_hull(2.8, 1.45, 0.42, S_BODY, S_DARK)
-    t = _turret_node(root, (0, 0.92, 0), (1.1, 1.0), 0.38, S_ACC)
+    hull = _tracked_hull(2.8, 1.45, 0.42, S_BODY, S_DARK)
+    t = _turret_node(hull.root, (0, hull.deck_y - 0.01, 0), (1.1, 1.0), 0.38, S_ACC)
     for sgn in (1, -1):
         _put(t, geom.cylinder(0.055, 1.15, 10, "x"), GUN, (0.45, 0.22, sgn * 0.12), (0, 0, 8), shiny=True)
     anims = {
         "Idle": _turret_idle("hull"),
-        "Move": {"hull": {"ty": [(0, 0), (0.16, 0.022), (0.32, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.16, 0.022), (0.32, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_flak_track", root, anims)
+    return finalize("ra2_soviet_flak_track", hull.root, anims)
 
 
 def build_ra2_soviet_demolition_truck():
@@ -662,48 +614,48 @@ def build_ra2_soviet_demolition_truck():
         "Idle": {},
         "Move": {"hull": {"ty": [(0, 0), (0.15, 0.02), (0.3, 0)]}, **_spin_anim(wl + wr)},
     }
-    return _finalize("ra2_soviet_demolition_truck", root, anims)
+    return finalize("ra2_soviet_demolition_truck", root, anims)
 
 
 def build_ra2_soviet_artillery():
-    root, wheels = _tracked_hull(3.35, 1.55, 0.5, S_BODY, S_DARK)
-    t = _turret_node(root, (-0.1, 1.0, 0), (1.3, 1.22), 0.4, S_ACC)
+    hull = _tracked_hull(3.35, 1.55, 0.5, S_BODY, S_DARK)
+    t = _turret_node(hull.root, (-0.1, hull.deck_y + 0.03, 0), (1.3, 1.22), 0.4, S_ACC)
     b = t.add(Node("barrel", pos=(0.55, 0.4, 0)))
     _put(b, geom.cylinder(0.08, 2.75, 12, "x"), GUN, (1.38, 0, 0), shiny=True)
     _put(b, geom.cylinder(0.12, 0.55, 12, "x"), GUN, (0.2, 0, 0), shiny=True)
     anims = {
         "Idle": _turret_idle("hull", {"barrel": {"rz": [(0, 0), (3.5, -2.5), (7, 0)]}}),
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_artillery", root, anims)
+    return finalize("ra2_soviet_artillery", hull.root, anims)
 
 
 def build_ra2_soviet_mcv():
-    root, wheels = _tracked_hull(3.6, 1.8, 0.62, S_BODY, S_DARK)
-    _put(root, geom.box((1.7, 0.75, 1.55)), S_ACC, (-0.65, 1.38, 0))
-    _put(root, geom.box((0.85, 0.5, 1.25)), S_BODY, (1.1, 1.28, 0))
-    _put(root, geom.box((0.15, 0.15, 1.35)), STEEL, (1.55, 1.58, 0), shiny=True)
-    arm = root.add(Node("arm", pos=(-1.45, 1.75, 0)))
+    hull = _tracked_hull(3.6, 1.8, 0.62, S_BODY, S_DARK)
+    _put(hull.root, geom.box((1.7, 0.75, 1.55)), S_ACC, (-0.65, hull.deck_y + 0.35, 0))
+    _put(hull.root, geom.box((0.85, 0.5, 1.25)), S_BODY, (1.1, hull.deck_y + 0.25, 0))
+    _put(hull.root, geom.box((0.15, 0.15, 1.35)), STEEL, (1.55, hull.deck_y + 0.55, 0), shiny=True)
+    arm = hull.root.add(Node("arm", pos=(-1.45, hull.deck_y + 0.72, 0)))
     _put(arm, geom.box((1.25, 0.12, 0.14)), S_RED, (0, 0, 0))
     anims = {
         "Idle": {"arm": {"rz": [(0, 0), (3, -5), (6, 0)]}},
-        "Move": {"hull": {"ty": [(0, 0), (0.2, 0.02), (0.4, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.2, 0.02), (0.4, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_mcv", root, anims)
+    return finalize("ra2_soviet_mcv", hull.root, anims)
 
 
 def build_ra2_soviet_war_miner():
-    root, wheels = _tracked_hull(3.1, 1.55, 0.5, S_BODY, S_DARK)
-    _put(root, geom.box((1.1, 0.6, 1.35)), S_ACC, (-0.85, 1.28, 0))
-    _put(root, geom.box((0.85, 0.5, 1.2)), S_BODY, (1.05, 1.22, 0))
-    drill = root.add(Node("drill", pos=(1.75, 0.65, 0)))
+    hull = _tracked_hull(3.1, 1.55, 0.5, S_BODY, S_DARK)
+    _put(hull.root, geom.box((1.1, 0.6, 1.35)), S_ACC, (-0.85, hull.deck_y + 0.31, 0))
+    _put(hull.root, geom.box((0.85, 0.5, 1.2)), S_BODY, (1.05, hull.deck_y + 0.25, 0))
+    drill = hull.root.add(Node("drill", pos=(1.75, hull.deck_y - 0.32, 0)))
     _put(drill, geom.cylinder(0.32, 0.55, 12, "x"), STEEL, (0, 0, 0), shiny=True)
     _put(drill, geom.cylinder(0.18, 0.75, 10, "x"), GUN, (0.15, 0, 0), shiny=True)
     anims = {
         "Idle": {"drill": {"rx": [(0, 0), (0.5, 180), (1.0, 360)]}},
-        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0, 0), (0.18, 0.025), (0.36, 0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_war_miner", root, anims)
+    return finalize("ra2_soviet_war_miner", hull.root, anims)
 
 
 def build_ra2_soviet_tesla_coil():
@@ -718,7 +670,7 @@ def build_ra2_soviet_tesla_coil():
         "Idle": {"base": {"ry": [(0, 0), (4, 0)]}},
         "Move": {},
     }
-    return _finalize("ra2_soviet_tesla_coil", root, anims)
+    return finalize("ra2_soviet_tesla_coil", root, anims)
 
 
 def build_ra2_allies_prism_tower():
@@ -730,7 +682,7 @@ def build_ra2_allies_prism_tower():
         "Idle": {"base": {"ry": [(0, 0), (4, 0)]}},
         "Move": {},
     }
-    return _finalize("ra2_allies_prism_tower", root, anims)
+    return finalize("ra2_allies_prism_tower", root, anims)
 
 
 def build_ra2_allies_grand_cannon():
@@ -744,7 +696,7 @@ def build_ra2_allies_grand_cannon():
         "Idle": {"barrel": {"rz": [(0, 0), (3, -3), (6, 0)]}},
         "Move": {},
     }
-    return _finalize("ra2_allies_grand_cannon", root, anims)
+    return finalize("ra2_allies_grand_cannon", root, anims)
 
 
 def build_ra2_allies_patriot():
@@ -758,7 +710,7 @@ def build_ra2_allies_patriot():
         "Idle": _turret_idle("base"),
         "Move": {},
     }
-    return _finalize("ra2_allies_patriot", root, anims)
+    return finalize("ra2_allies_patriot", root, anims)
 
 
 def build_ra2_allies_pillbox():
@@ -768,7 +720,7 @@ def build_ra2_allies_pillbox():
     _put(root, geom.box((0.85, 0.18, 0.12)), GUN, (0.15, 0.72, 0))
     _put(root, geom.box((0.1, 0.28, 1.25)), A_DARK, (-0.65, 0.45, 0))
     anims = {"Idle": {}, "Move": {}}
-    return _finalize("ra2_allies_pillbox", root, anims)
+    return finalize("ra2_allies_pillbox", root, anims)
 
 
 def build_ra2_allies_bunker():
@@ -779,7 +731,7 @@ def build_ra2_allies_bunker():
     for sgn in (1, -1):
         _put(root, geom.box((1.75, 0.18, 0.12)), A_BODY, (0, 0.95, sgn * 0.78))
     anims = {"Idle": {}, "Move": {}}
-    return _finalize("ra2_allies_bunker", root, anims)
+    return finalize("ra2_allies_bunker", root, anims)
 
 
 def build_ra2_soviet_bunker():
@@ -789,7 +741,7 @@ def build_ra2_soviet_bunker():
     _put(root, geom.box((1.0, 0.3, 0.14)), GUN, (0.3, 0.68, 0))
     _put(root, geom.box((1.3, 0.16, 0.12)), S_RED, (0, 1.08, 0))
     anims = {"Idle": {}, "Move": {}}
-    return _finalize("ra2_soviet_bunker", root, anims)
+    return finalize("ra2_soviet_bunker", root, anims)
 
 
 def build_ra2_soviet_sentry_gun():
@@ -802,7 +754,7 @@ def build_ra2_soviet_sentry_gun():
         "Idle": _turret_idle("base"),
         "Move": {},
     }
-    return _finalize("ra2_soviet_sentry_gun", root, anims)
+    return finalize("ra2_soviet_sentry_gun", root, anims)
 
 
 def build_ra2_soviet_flak_cannon():
@@ -816,7 +768,7 @@ def build_ra2_soviet_flak_cannon():
         "Idle": _turret_idle("base"),
         "Move": {},
     }
-    return _finalize("ra2_soviet_flak_cannon", root, anims)
+    return finalize("ra2_soviet_flak_cannon", root, anims)
 
 
 def build_ra2_soviet_wall():
@@ -826,7 +778,7 @@ def build_ra2_soviet_wall():
     for x in (-0.55, 0, 0.55):
         _put(root, geom.box((0.28, 0.14, 0.14)), S_RED, (x, 1.35, 0))
     anims = {"Idle": {}, "Move": {}}
-    return _finalize("ra2_soviet_wall", root, anims)
+    return finalize("ra2_soviet_wall", root, anims)
 
 
 def build_ra2_soviet_mine():
@@ -835,7 +787,7 @@ def build_ra2_soviet_mine():
     _put(root, geom.uv_sphere(0.2, 10, 6), S_BODY, (0, 0.22, 0), scale=(1, 0.55, 1))
     _put(root, geom.cylinder(0.06, 0.12, 8), S_RED, (0, 0.32, 0))
     anims = {"Idle": {}, "Move": {}}
-    return _finalize("ra2_soviet_mine", root, anims)
+    return finalize("ra2_soviet_mine", root, anims)
 
 
 def build_ra2_soviet_terror_drone():
@@ -852,7 +804,7 @@ def build_ra2_soviet_terror_drone():
         "Idle": {f"leg{i}": {"ry": [(0, 0), (1.2, 6 if i % 2 else -6), (2.4, 0)]} for i in range(4)},
         "Move": {"body": {"ty": [(0, 0), (0.3, 0.06), (0.6, 0)]}},
     }
-    return _finalize("ra2_soviet_terror_drone", root, anims)
+    return finalize("ra2_soviet_terror_drone", root, anims, unit_type="air")
 
 
 def build_ra2_soviet_squid():
@@ -872,7 +824,7 @@ def build_ra2_soviet_squid():
                  for i in range(6)},
         "Move": {"body": {"ty": [(0, 0), (1.2, 0.05), (2.4, 0)]}},
     }
-    return _finalize("ra2_soviet_squid", root, anims)
+    return finalize("ra2_soviet_squid", root, anims, unit_type="sea")
 
 
 def build_ra2_soviet_typhoon_sub():
@@ -888,7 +840,7 @@ def build_ra2_soviet_typhoon_sub():
         "Idle": {"body": {"ty": [(0, 0), (2.8, 0.02), (5.6, 0)]}},
         "Move": {"body": {"ty": [(0, 0), (1.4, 0.03), (2.8, 0)]}},
     }
-    return _finalize("ra2_soviet_typhoon_sub", root, anims)
+    return finalize("ra2_soviet_typhoon_sub", root, anims)
 
 
 def build_ra2_soviet_dreadnought():
@@ -905,7 +857,7 @@ def build_ra2_soviet_dreadnought():
         "Idle": {"root": {"ty": [(0, 0), (2.4, 0.025), (4.8, 0)]}},
         "Move": {"root": {"ty": [(0, 0), (1.2, 0.035), (2.4, 0)]}},
     }
-    return _finalize("ra2_soviet_dreadnought", root, anims)
+    return finalize("ra2_soviet_dreadnought", root, anims)
 
 
 def build_ra2_soviet_sea_scorpion():
@@ -920,7 +872,7 @@ def build_ra2_soviet_sea_scorpion():
         "Idle": _turret_idle("root"),
         "Move": {"root": {"ty": [(0, 0), (1, 0.03), (2, 0)]}},
     }
-    return _finalize("ra2_soviet_sea_scorpion", root, anims)
+    return finalize("ra2_soviet_sea_scorpion", root, anims)
 
 
 # ---------- 步兵 / 人形 ----------
@@ -969,7 +921,7 @@ def _dog(name, coat):
             "leg_fr": {"rx": [(0, 0), (0.1, -25), (0.3, 0)]},
         },
     }
-    return _finalize(name, root, anims)
+    return finalize(name, root, anims)
 
 
 def build_ra2_allies_gi():
