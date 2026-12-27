@@ -23,10 +23,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .glb import build_glb, verify_glb
-from .model import LOOP_ANIM_NAMES, anim_extras
+from .model import anim_extras
 from .ra2_units import RA2_BUILDERS
 from .render import anim_strip, render_dirs, sheet_of, validate_dirs
-from .units import BUILDERS as LEGACY_BUILDERS, LEGACY_LOOP_ANIMS
+from .units import BUILDERS as LEGACY_BUILDERS
 
 OUT = Path(__file__).resolve().parent.parent / "generated"
 log = logging.getLogger("proc.main")
@@ -99,9 +99,8 @@ def _registry(include_legacy):
 
 
 def _meta_of(unit, dirs, cell, *, legacy=False):
-    """sprite meta.json 内容（RA2 路径与 GLB extras 同源）。"""
-    loop_names = LEGACY_LOOP_ANIMS if legacy else LOOP_ANIM_NAMES
-    anims = {name: anim_extras(unit, name, spec, loop_names=loop_names)
+    """sprite meta.json 内容（anims 与 GLB clip extras 同源，均走 model.anim_extras）。"""
+    anims = {name: anim_extras(unit, name, spec)
              for name, spec in unit.animations.items() if spec}
     return {
         "name": unit.name,

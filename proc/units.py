@@ -15,7 +15,13 @@ from . import geom
 from .model import Node, Unit, mat_apply, mat_trs
 
 # legacy 动作名里哪些是循环播放（与 RTS 的 Idle/Walk/Move 不是同一套契约）
-LEGACY_LOOP_ANIMS = frozenset({"Idle", "Move", "Run"})
+# 注意含 Walk：gi_soldier 的 Walk 是 1.0 s 的循环步态，与 RA2 的 0.7 s 契约无关但同样循环。
+LEGACY_LOOP_ANIMS = frozenset({"Idle", "Walk", "Move", "Run"})
+
+
+def _legacy_unit(name, root, anims):
+    """legacy 出口：不套三轨/meta 契约，只把 loop 集合写进 Unit，供 GLB 与 meta 共用。"""
+    return Unit(name, root, anims, loop_anims=LEGACY_LOOP_ANIMS)
 
 
 def _c(hex_str):
@@ -154,7 +160,7 @@ def build_grizzly_tank():
         },
         "Move": move,
     }
-    return Unit("grizzly_tank", root, anims)
+    return _legacy_unit("grizzly_tank", root, anims)
 
 
 # ---------- 2. 军犬（德国牧羊犬：放样躯干、黑鞍贴层、分段四肢、三角立耳、刀状尾） ----------
@@ -225,7 +231,7 @@ def build_attack_dog():
             "head": {"rz": [(0, -34), (0.3, -30), (0.6, -34)]},
         },
     }
-    return Unit("attack_dog", root, anims)
+    return _legacy_unit("attack_dog", root, anims)
 
 
 # ---------- 3. 现代步兵（7.5 头身放样躯干、双骨 IK 双手握枪低姿戒备、真实步行步态） ----------
@@ -312,7 +318,7 @@ def build_gi_soldier():
             "head": {"ry": [(0, -3), (0.5, 3), (1.0, -3)]},
         },
     }
-    return Unit("gi_soldier", root, anims)
+    return _legacy_unit("gi_soldier", root, anims)
 
 
 def _bomb_mesh():
@@ -373,7 +379,7 @@ def build_intruder():
                          "ty": [(0, 0), (2.6, 0)]},
         },
     }
-    return Unit("intruder", root, anims)
+    return _legacy_unit("intruder", root, anims)
 
 
 # ---------- 5. 155mm 榴弹炮（M198 式：箱型大架、大型炮盾、常仰角身管、辐条大轮、驻锄） ----------
@@ -429,7 +435,7 @@ def build_howitzer():
             "carriage": {"ry": [(0, 0), (0.15, -1.4), (1.0, 0), (2.2, 0)]},
         },
     }
-    return Unit("howitzer", root, anims)
+    return _legacy_unit("howitzer", root, anims)
 
 
 # ---------- 6. 核动力航母（尼米兹式：外飘甲板、左舷斜角甲板、右舷舰岛、弹射器轨道、多机停放） ----------
@@ -515,7 +521,7 @@ def build_carrier():
             "hull": {"ty": [(0, 0), (1.5, 0.04), (3.0, 0)]},
         },
     }
-    return Unit("carrier", root, anims)
+    return _legacy_unit("carrier", root, anims)
 
 
 BUILDERS = {

@@ -444,6 +444,8 @@ def build_glb(unit) -> bytes:
             "name": anim_name,
             "channels": channels,
             "samplers": samplers,
+            # loop 集合由 unit.loop_anims 决定（RA2 默认 LOOP_ANIM_NAMES，legacy 自带）；
+            # 与 main._meta_of 走同一个 anim_extras，两条产物逐字段一致。
             "extras": anim_extras(unit, anim_name, spec),
         })
 

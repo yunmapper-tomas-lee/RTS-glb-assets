@@ -57,6 +57,17 @@ class MetaConsistency(unittest.TestCase):
         self.assertFalse(meta["rtsCompliant"])
         self.assertTrue(meta["anims"]["Run"]["loop"])
 
+    def test_legacy_glb_extras_equal_meta_anims(self):
+        """legacy 也不应有双份 loop 契约：GLB extras 与 meta.json 逐字段一致。"""
+        from proc.glb import build_glb
+        for name in ("attack_dog", "carrier", "gi_soldier", "grizzly_tank", "howitzer", "intruder"):
+            with self.subTest(unit=name):
+                u = LEGACY_BUILDERS[name]()
+                meta = main_mod._meta_of(u, 8, 512, legacy=True)
+                root, _bin = split_glb(build_glb(u))
+                glb_extras = {a["name"]: a["extras"] for a in root["animations"]}
+                self.assertEqual(meta["anims"], glb_extras)
+
 
 class PipelineEndToEnd(unittest.TestCase):
     def test_main_writes_glb_sprites_meta(self):

@@ -1,8 +1,11 @@
 """RTS 接入契约的唯一实现：三轨动画、Walk 归一、Fire 自动生成、meta 推断。
 
-ra2_units.py 的 59 个单位与 units.py 的 6 个 legacy 单位都从这里取契约，
+ra2_units.py 的 59 个 RA2 单位都从这里取契约（`from .rts import finalize`），
 避免"同一份规则写两遍、各自演化"。GLB 与 sprite 共用同一份 Unit，因此
 这里产出的 meta / animations 天然对两条产物生效。
+
+legacy 6 个单位（units.py）**不套这套契约**：它们保留写实动作名、没有 meta，
+出口是 `units._legacy_unit`（只设置 `Unit.loop_anims`）；详见 docs/02 §6.1。
 
 约定（与 docs/02-coordinates-and-contract.md 一致）：
 - 动画三轨：Idle / Walk / Fire；Move 自动改名 Walk，空轨不导出 clip；

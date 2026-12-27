@@ -125,14 +125,17 @@ class Node:
 
 
 class Unit:
-    __slots__ = ("name", "root", "animations", "meta")
+    __slots__ = ("name", "root", "animations", "meta", "loop_anims")
 
     def __init__(self, name: str, root: Node, animations: AnimationSet | None = None,
-                 meta: UnitMeta | None = None):
+                 meta: UnitMeta | None = None, loop_anims=None):
         self.name = name
         self.root = root
         self.animations: AnimationSet = animations or {}
         self.meta: UnitMeta = meta or {}
+        # 循环播放的动画名集合；None = 走 RTS 默认（LOOP_ANIM_NAMES）。
+        # legacy 写实单位用 LEGACY_LOOP_ANIMS，保证 GLB extras 与 meta.json 一致。
+        self.loop_anims = frozenset(loop_anims) if loop_anims is not None else LOOP_ANIM_NAMES
 
     def find(self, name):
         for n in self.root.walk():
@@ -204,13 +207,16 @@ def anim_duration(spec):
     return dur
 
 
-def anim_extras(unit, name, spec, *, loop_names=LOOP_ANIM_NAMES):
+def anim_extras(unit, name, spec, *, loop_names=None):
     """clip extras 的唯一来源：GLB（glb.py）与 sprite meta.json（main.py）共用。
 
     之前这里是两份副本（"新增第四轨必须改两处"）：现在只改这一处。
     duration 统一保留 3 位小数，保证 GLB 与 meta.json 的数值一致。
-    legacy 写实单位可传自己的 loop_names（它们不套 RTS 三轨契约）。
+    loop 集合优先用 unit.loop_anims（legacy 单位自带 LEGACY_LOOP_ANIMS），
+    这样 GLB extras 与 meta.json 对同一单位永远一致。
     """
+    if loop_names is None:
+        loop_names = getattr(unit, "loop_anims", None) or LOOP_ANIM_NAMES
     extras = {"duration": round(anim_duration(spec), 3),
               "loop": name in loop_names}
     cycle = (unit.meta or {}).get("walkCycleDistance")
