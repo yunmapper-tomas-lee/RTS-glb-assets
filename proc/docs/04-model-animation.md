@@ -1,0 +1,292 @@
+# 04 · 模型树与动画（`model.py` + 姿态助手）
+
+`model.py` 是 GLB 与 sprite **共同的语言**：同一份节点树、同一套 TRS 语义、同一套采样函数。只要这两个后端还共用它，GLB 与 sprite 就不可能"长得不一样"。
+
+---
+
+## 1. 数据结构
+
+### 1.1 `Node`
+
+```python
+class Node:
+    __slots__ = ("name", "pos", "rot", "scale", "parts", "children")
+
+    def __init__(self, name, pos=(0,0,0), rot=(0,0,0), scale=(1,1,1)):
+        self.parts = []      # list[(Mesh, (r,g,b), shiny)]
+        self.children = []
+
+    def add(self, child) -> Node       # 挂子节点，返回 child（便于链式）
+    def part(self, mesh, color, shiny=False) -> Node   # 加零件，返回 self
+    def walk(self)                     # 先序遍历生成器（含自身）
+```
+
+关键点：
+
+- `parts` 里的 `Mesh` **已经是节点局部坐标**（`_put()` 用 `geom.transformed()` 摆好）。节点自身只提供 TRS，不再有"零件局部偏移"这一层。
+- `color` 是 `(r,g,b)` 0–255 整数元组，导出时 `/255` 变 COLOR_0 顶点色；`shiny=True` 走金属材质（GLB）或加 Blinn-Phong 高光（sprite）。
+- `add()` 与 `part()` 都返回对象本身，所以可以 `_put(root.add(Node("turret")), mesh, c)` 或链式。
+
+### 1.2 `Unit`
+
+```python
+class Unit:
+    __slots__ = ("name", "root", "animations", "meta")
+    # name       : GLB / 文件名 / 顶点色无关的唯一名（=照片名）
+    # root       : Node 树根
+    # animations : {clip: {node: {prop: [(t, v)]}}}
+    # meta       : {"unitType", "speed", "walkCycleDistance"?}
+
+    def find(self, name) -> Node        # 遍历查找，找不到抛 KeyError("节点不存在: x")
+    def nodes(self) -> list[Node]       # list(root.walk())，索引序 = glTF nodes 下标
+```
+
+**`nodes()` 的顺序即 glTF `nodes[]` 的顺序**，`build_glb` 用 `index_of = {n.name: i}` 反查；`scenes[0].nodes = [0]` 恒为根节点（所以 `root` 必须是最先被 `walk()` 到的——它是）。
+
+---
+
+## 2. 矩阵与四元数
+
+### 2.1 `mat_trs(pos, rot_deg, scale)` → `T·Rz·Ry·Rx·S`
+
+```python
+r = [[cz*cy, cz*sy*sx - sz*cx, cz*sy*cx + sz*sx],
+     [sz*cy, sz*sy*sx + cz*cx, sz*sy*cx - cz*sx],
+     [-sy,   cy*sx,            cy*cx           ]]
+m[i][j] = r[i][j] * scale[j]      # 列缩放 = 先缩放
+m[i][3] = pos[i]                  # 行主序、点右乘：v' = M·v
+```
+
+- **行主序、点右乘**（`mat_apply` 里手写展开，没有用 numpy）。
+- 旋转合成顺序 **先 x，后 y，再 z**（即 `R = Rz·Ry·Rx`）。这是内旋（intrinsic）顺序，与 Unity/glTF 常见约定一致。
+- 缩放是**沿节点自身轴**（右乘 S），因此"先缩放后旋转"。
+
+### 2.2 `euler_to_quat(rot_deg)` → `[x, y, z, w]`
+
+```python
+qx = quat_axis((1,0,0), rx); qy = ...; qz = ...
+return quat_mul(qz, quat_mul(qy, qx))     # q = qz ⊗ qy ⊗ qx
+```
+
+`quat_mul` 是 Hamilton 积（`[x,y,z,w]` 布局，与 glTF 一致）。**这个顺序必须与 `mat_trs` 的 `Rz·Ry·Rx` 严格同构**，否则 GLB 的静态姿态与 sprite 渲染姿态会差一个旋转——这是排查"模型在引擎里翻倒/旋转 90°"的第一嫌疑点。
+
+`quat_axis(axis, deg)` 返回 `[ax·sin(h), ay·sin(h), az·sin(h), cos(h)]`，`h = deg/2`。
+
+### 2.3 `mat_mul / mat_identity / mat_apply`
+
+- `mat_apply(m, v)` 手写展开 3×3 + 平移，不做齐次 w（平移量直接相加，等价于 w=1）。**不要**传入 w≠1 的矩阵（本仓库没有投影矩阵，不需要）。
+- `mat_mul(a, b)` 是 4×4 全乘（`a·b`）。层级累乘写法固定为 `mat_mul(parent_world, mat_trs(node.pos, node.rot, node.scale))`。
+- `glb._mat_inv(m)` 用高斯-约当求逆（奇异抛 `ValueError("矩阵奇异")`），只在静态烘焙里用。
+
+---
+
+## 3. 动画语义与采样
+
+### 3.1 数据形状
+
+```python
+animations["Walk"]["thigh_l"]["rz"] = [(0,-15), (0.25,2), (0.5,20), (0.75,4), (1.0,-15)]
+#                    节点名      属性               [(秒, 值), ...]
+```
+
+支持的属性（`sample_anim` 里的分支）：`tx ty tz`（平移）、`rx ry rz`（欧拉角，度）、`s`（均匀缩放）、`sx sy sz`（单轴缩放）。**没有四元数属性、没有颜色/可见性/材质动画**。
+
+### 3.2 `sample_anim(unit, anim_name, t)` → `{node: (pos, rot, scale)}`
+
+对**每个节点**返回完整的 TRS：先取节点基础值，再用 spec 覆盖（缺省属性保持基础值）。这就是"覆盖式动画"——写一条 `ty` 不会把 `pos[0]` 清零。
+
+```python
+pose = sample_anim(unit, "Walk", 0.35)
+# {"hull": ([0,0.02,0], [0,0,0], [1,1,1]), "wheel_l0": (..., [0,0,-180], ...), ...}
+```
+
+注意：`pose` 的 key 是**全部节点**，因此渲染时未动画节点也有正确基础 TRS（`render._world_parts` 里 `if pose:` 分支即可统一处理）。
+
+### 3.3 `_lerp_keys(keys, t)` — 标量线性插值
+
+```python
+if t <= keys[0][0]:  return keys[0][1]      # 前置 clamp
+if t >= keys[-1][0]: return keys[-1][1]     # 后置 clamp
+# 找到区间 [t0,t1]，f = (t-t0)/(t1-t0)，返回 v0 + (v1-v0)*f
+# 若 v 是 tuple/list → 逐分量插值（当前没有用到，预留）
+```
+
+三个必须知道的后果：
+
+1. **没有缓动**：所有过渡是直线。想要"弹一下"，靠打 3–4 个关键帧（例如炮管后坐 `[(0,0),(0.07,-0.16),(0.28,0)]`）。
+2. **旋转按欧拉角数值插值**，越过 ±180° 会走数值路径而不是最短角。**禁止**写 `[(0,170),(1,-170)]`，要写 `[(0,170),(1,190)]`。车轮滚动 `0 → -360` 是安全的（连续递减）。
+3. **前置/后置 clamp**：`t` 超出范围时停在首/末帧。因此非循环 clip（`Fire`）的末帧必须是"回到原位"的值，否则播完卡在异常姿态。
+
+### 3.4 `anim_duration(spec)`
+
+```python
+dur = max(所有通道最后一帧的时间)
+```
+
+它决定：GLB 的 `animations[i].extras.duration`、`meta.json` 的 `anims[i].duration`、以及 `anim_strip` 的采样时间轴。**没有"整段时长"字段**，一个通道写长了整段就长。写 Walk 时若某个通道末帧是 0.36 而别的通道是 0.7，`_normalize_walk` 会按 0.7 统一缩放所有通道时间（相位不变）。
+
+### 3.5 关键帧书写范式（可直接抄）
+
+```python
+# 1) 车轮滚动：1 循环 360°，方向 -z（前进）
+spin = [(0, 0), (0.175, -90), (0.35, -180), (0.525, -270), (0.7, -360)]
+# 或 ra2_units._spin_anim(names, cycles=1, dur=0.7)
+
+# 2) 车体呼吸（Idle）：正弦近似 3 帧
+"hull": {"ty": [(0, 0), (1.8, 0.012), (3.6, 0)]}
+
+# 3) 双足步态：两腿反相，周期 1.0 s（gi_soldier）
+thigh_f = [(0,-15), (0.25,2), (0.5,20), (0.75,4), (1.0,-15)]     # 前腿
+knee_f  = [(0,-25), (0.25,-45), (0.5,-8), (0.75,-12), (1.0,-25)] # 脚跟着地时膝近伸直
+thigh_b = [(0,20), (0.25,4), (0.5,-15), (0.75,2), (1.0,20)]      # 反相
+knee_b  = [(0,-8), (0.25,-12), (0.5,-25), (0.75,-45), (1.0,-8)]
+
+# 4) 对角小跑步态（狗）：fl+rr 同相、fr+rl 反相
+gait_a = [(0,34), (0.15,0), (0.3,-34), (0.45,0), (0.6,34)]
+gait_b = [(0,-34), (0.15,0), (0.3,34), (0.45,0), (0.6,-34)]
+fold_a = [(0,-10), (0.15,-15), (0.3,-20), (0.45,-50), (0.6,-10)]  # 后小腿：摆相收腿
+
+# 5) 开火后坐（Fire，0.3 s，末帧归零）
+"barrel": {"tx": [(0,0), (0.07,-0.16), (0.28,0)], "rz": [(0,0), (0.07,3.0), (0.28,0)]}
+
+# 6) 缩放显隐特技（榴弹炮弹丸/闪光/机载炸弹）
+"flash": {"s": [(0,0.001), (0.1,0.001), (0.16,1.7), (0.45,1.0), (0.65,0.001), (2.2,0.001)]}
+```
+
+---
+
+## 4. 姿态助手（在 `units.py`，被 `ra2_units.py` 复用）
+
+这四个函数解决"手算旋转角"的问题。**它们返回的是度，直接塞进 `Node(rot=...)` 或动画键值**。
+
+### 4.1 `_c(hex_str)` / `_put(...)`
+
+```python
+def _c(hex_str):  return tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4))   # "4B5340" → (75,83,64)
+
+def _put(node, mesh, color, offset=(0,0,0), rot=(0,0,0), scale=(1,1,1), shiny=False)
+```
+`_put` = `node.part(geom.transformed(mesh, offset, rot, scale), color, shiny)`，返回 `node`。
+
+### 4.2 `_hang(sections, segments=10)` — 把"沿 +x 的放样体"变成"向下垂的肢体"
+
+```python
+def _hang(sections, segments=10):
+    return geom.transformed(geom.loft(sections, segments), rot_deg=(0, 0, -90))
+```
+
+数学：`Rz(-90°)·(1,0,0) = (0,-1,0)`，于是"截面 x 递增"变成"沿 -y 向下延伸"，肢体根部在节点原点。所有肢体（上臂、大腿、小腿、狗腿、炮管以外的竖向杆件）都这么写：
+
+```python
+_put(arm, _hang([(0,0,0, 0.055,0.055), (l1,0,0, 0.045,0.045)]), uni)   # 上臂长 l1
+```
+
+### 4.3 `_aim_rot(dx, dy, dz)` — 让"沿 -y 悬垂的肢体"指向 d
+
+```python
+def _aim_rot(dx, dy, dz):
+    n = sqrt(dx*dx+dy*dy+dz*dz); dx,dy,dz = dx/n, dy/n, dz/n
+    rx = degrees(asin(clamp(-dz)))
+    rz = degrees(atan2(dx, -dy))
+    return [rx, 0.0, rz]
+```
+
+**推导**（可用于验证改动）：`R = Rz·Ry(0)·Rx`，作用于基准方向 `(0,-1,0)`：
+
+```
+Rx(rx)·(0,-1,0) = (0, -cos rx, -sin rx)
+Rz(rz)·上述     = (cos rx·sin rz, -cos rx·cos rz, -sin rx)
+```
+
+令其等于单位向量 `d`：`d.z = -sin rx → rx = asin(-dz)`；`d.x / (-d.y) = tan rz → rz = atan2(dx, -dy)`。**只有两个自由度（ry 恒 0）**，所以这个函数不能让肢体绕自身轴滚转。
+
+### 4.4 `_aim_x_rot(dx, dy, dz)` — 让"前方为 +x 的物体"（枪械/相机/导轨）指向 d
+
+```python
+ry = degrees(asin(clamp(-dz)))
+rz = degrees(atan2(dy, dx))
+return [0.0, ry, rz]
+```
+
+推导：`Ry(ry)·(1,0,0) = (cos ry, 0, -sin ry)`，再 `Rz(rz)` 得 `(cos ry·cos rz, cos ry·sin rz, -sin ry)`；故 `ry = asin(-dz)`、`rz = atan2(dy, dx)`。
+
+用途（`build_gi_soldier` 的步枪，枪口朝前下 40°）：
+
+```python
+grot = _aim_x_rot(0.766, -0.643, 0.06)     # 单位化后 ≈ 枪口向下前方
+g = root.add(Node("gun", pos=(0.17, 1.12, -0.06), rot=grot))
+```
+
+### 4.5 `_ik_pose(shoulder, target, l1, l2, pole)` — 双骨 IK（肩→肘→手）
+
+```python
+r1, r2 = _ik_pose(sh, hand, l1=0.29, l2=0.28, pole=(-0.3,-0.6,0.8))
+arm  = root.add(Node(f"arm_{tag}", pos=sh, rot=r1))
+fore = arm.add(Node(f"forearm_{tag}", pos=(0,-l1,0), rot=r2))   # 下段相对上段
+```
+
+算法逐步（全部是纯几何，无迭代）：
+
+1. `d = target - shoulder`，`dist = |d|`，`u = d/dist`（超距时把 `dist` 夹到 `(l1+l2)*0.999`，即手臂伸直）。
+2. 余弦定理求肩角：`cosA = (l1² + dist² - l2²) / (2·l1·dist)`，`A = acos(clamp(cosA))`。
+3. 极向量正交化：`p = pole - (pole·u)u`，归一化。这决定**肘部朝哪边弯**（"肘眼"方向）。
+4. 上臂方向 `u1 = u·cosA + p·sinA`；肘点 `e = shoulder + l1·u1`。
+5. 下臂方向 `v2 = target - e`；若 `|v2| > l2` 或退化（`< 1e-6`）则用 `u1` 兜底。
+6. `r1 = _aim_rot(u1)`（世界/父空间）；`r2 = _aim_rot(R(r1)⁻¹·v2)` —— 把 `v2` 变到上臂局部空间再求角，所以 `r2` 是**相对父节点**的旋转。
+
+`R(r1)⁻¹` 的实现是 4×4 转置（`mat_trs((0,0,0), r1, (1,1,1))` 平移为 0，转置即逆）。
+
+**选 pole 的经验**：
+- 左手托护木 → 肘向外向下：`pole=(-0.3,-0.6,0.8)`（+z 侧）
+- 右手握把 → 肘向外向下：`pole=(-0.5,-0.3,-0.8)`（-z 侧）
+- 想让肘"朝天/朝地"就把 pole 的 y 分量加大；pole 与 `u` 平行时（退化）会得到不确定姿态——**避免 pole 与目标方向共线**。
+
+`build_gi_soldier` 用它把左手精确放到护木上，而不是硬编码角度：
+
+```python
+hand_l = mat_apply(mat_trs(grip, grot, (1,1,1)), (0.17, 0.03, 0.0))   # 护木在枪械局部的位置 → 世界
+```
+
+---
+
+## 5. 单位构造的完整范例（照这个骨架写新单位）
+
+```python
+def build_ra2_allies_rhino():
+    # 1) 根节点 + 车体（通用零件）
+    root, wheels = _tracked_hull(3.35, 1.62, 0.5, S_BODY, S_DARK)
+
+    # 2) 炮塔（必须叫 turret，引擎会转它）
+    t = _turret_node(root, (0.1, 1.0, 0), (1.65, 1.4), 0.55, S_BODY)
+    _put(t, geom.wedge((0.6, 0.5, 1.0)), S_BODY, (1.05, 0.25, 0))
+    _put(t, geom.box((0.5, 0.38, 1.1)),  S_BODY, (-1.0, 0.2, 0))
+    _barrel(t, 2.1, 0.065)                       # 炮管节点名 barrel
+
+    # 3) 动画：Idle 不许动 turret；Move 里轮子反相滚动 + 车体颠簸
+    anims = {
+        "Idle": _turret_idle("hull", {"barrel": {"rz": [(0,0), (2.5,-1.5), (5,0)]}}),
+        "Move": {"hull": {"ty": [(0,0), (0.18,0.025), (0.36,0)]}, **_spin_anim(wheels)},
+    }
+
+    # 4) 唯一出口：补三轨 / 统一 Walk 0.7s / 推断 meta
+    return _finalize("ra2_soviet_rhino", root, anims)
+```
+
+四个动作缺一不可：**根节点名（决定 Idle 的 bob 通道）→ `turret` 命名 → `_turret_idle` 不摇塔 → `_finalize` 出口**。
+
+---
+
+## 6. 易错点
+
+| 现象 | 原因 |
+|---|---|
+| GLB 里模型站着，sprite 里躺着（或差 90°） | `euler_to_quat` 与 `mat_trs` 的旋转顺序不一致（改了一处没改另一处） |
+| 动画"没生效"但 GLB 有 channel | 通道写在了不存在的节点名上：`sample_anim` 静默忽略，`build_glb` 的 `unit.find()` 才会 KeyError |
+| 动画通道打到别的部件 | 节点重名（`index_of` 字典覆盖） |
+| 播完卡在异常姿态 | 非循环 clip 末帧没有回到基础值 |
+| 旋转"抄近路"或抖动 | 关键帧跨 ±180°，欧拉线性插值走错方向 |
+| 手穿过身体 | IK 的 pole 选在错误一侧（肘反向弯） |
+| 腿像"拖地" | 膝关节通道只写了 thigh，没写 shin（膝盖不会弯） |
+| 轮子倒转 | `rz` 用了 +360 而不是 -360 |
+| Walk 有的快有的慢 | 直接写了 `anims` 没走 `_finalize`（`_normalize_walk` 未执行） |
+| 引擎里炮塔乱转 | Idle 里驱动了 `turret`（必须用 `_turret_idle`） |

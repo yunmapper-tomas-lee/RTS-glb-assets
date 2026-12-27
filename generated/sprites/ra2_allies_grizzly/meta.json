@@ -1,0 +1,31 @@
+{
+  "name": "ra2_allies_grizzly",
+  "unitType": "tracked",
+  "speed": 3.2,
+  "walkCycleDistance": 1.26,
+  "sprite": {
+    "dirs": 8,
+    "cell": 512,
+    "yaw0": "front(+x)",
+    "yawStep": 45.0,
+    "pivot": [
+      0.5,
+      1.0
+    ]
+  },
+  "anims": {
+    "Idle": {
+      "duration": 4,
+      "loop": true
+    },
+    "Walk": {
+      "duration": 0.7,
+      "loop": true,
+      "cycleDistance": 1.26
+    },
+    "Fire": {
+      "duration": 0.3,
+      "loop": false
+    }
+  }
+}
