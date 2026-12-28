@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+
+      # 1) 契约 / 几何 / GLB 结构 / 渲染 / CLI 测试（含 golden 哈希与 python -O 门禁回归）
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+      # 2) 重新生成 GLB 并与入库产物逐字节对账（防过期产物）
+      - name: Rebuild GLBs and check they match committed artifacts
+        run: |
+          python -m proc.build_ra2
+          python -m proc.check_symmetry
+          git diff --exit-code -- generated/glb/
+
+      # 3) 可选：Khronos 官方 glTF-Validator（node 侧，非运行依赖）
+      - name: Khronos glTF-Validator
+        run: |
+          mkdir -p .tools && cd .tools
+          npm init -y >/dev/null
+          npm install gltf-validator --no-audit --no-fund
+          cd ..
+          node tools/validate_glb.mjs

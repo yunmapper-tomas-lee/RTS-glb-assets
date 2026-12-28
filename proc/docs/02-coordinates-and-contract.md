@@ -389,7 +389,7 @@ if loop_names is None:
 extras = {"duration": round(anim_duration(spec), 3), "loop": name in loop_names}
 ```
 
-`glb.build_glb` 显式传 `loop_names=getattr(unit, "loop_anims", None) or ()`，`main._meta_of` 不传（走 `anim_extras` 的默认分支，同样读 `unit.loop_anims`），两边读的是**同一个 `unit.loop_anims`**，因此 GLB extras 与 `meta.json.anims` 对 RA2 与 legacy 都逐字段一致（`tests/test_pipeline.py:test_sprite_meta_anims_equal_glb_extras` 与 `test_legacy_glb_extras_equal_meta_anims` 钉住）。
+`glb.build_glb` 与 `main._meta_of` **都不传 `loop_names`**（走 `anim_extras` 的默认分支，读 `unit.loop_anims`），两边读的是**同一个 `unit.loop_anims`**，因此 GLB extras 与 `meta.json.anims` 对 RA2 与 legacy 都逐字段一致（`tests/test_pipeline.py:test_sprite_meta_anims_equal_glb_extras` 与 `test_legacy_glb_extras_equal_meta_anims` 钉住）。
 
 legacy 实测 loop 值（`--legacy` 重导出后）：`attack_dog` Idle/Run=true；`carrier` Idle=true、Launch/Land=false；`gi_soldier` Idle/Walk=true；`grizzly_tank` Idle/Move=true；`howitzer` Idle=true、Fire=false；`intruder` Idle=true、Bomb=false。其中 `gi_soldier` 的 `Walk` 是 1.0 s 的写实循环步态，**与 RA2 的 0.7 s 契约无关**，只是同样循环播放——这也是 `LEGACY_LOOP_ANIMS` 含 `Walk` 的原因。
 

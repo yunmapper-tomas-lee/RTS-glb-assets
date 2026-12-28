@@ -2,7 +2,12 @@
 
 渲染器是一个**纯 CPU 的斜轴（2.5D）painter**：把每个面投影成 2D 多边形，按深度从远到近填充，得到 RA2 那种"等轴测斜视角"的 sprite。它不追求物理正确，追求**稳定、可重复、边缘干净**（RTS 精灵图需要大量方向帧，任何抖动/黑边都会在游戏里被放大）。
 
-产出：`generated/sprites/<unit>/dir_NN.png`（512×512 RGBA）、`<unit>_sheet.png`、`--anim` 时的 6 帧序列图。
+`render.py` 共 288 行：投影/光照/painter/超采样/RGB bleed/共享视窗/拼板。两个入口约定：
+
+- 方向数只接受 **`DIR_CHOICES = (4, 8, 16, 32, 64)`**（`render.validate_dirs`，非法值 `raise RenderError`）。
+- 渲染失败（无可见面 / 方向数非法）统一 `raise RenderError`，不是 `assert`。
+
+产出：`generated/sprites/<unit>/dir_NN.png`（512×512 RGBA）、`<unit>_sheet.png`、`--anim` 时的 6 帧序列图；legacy 单位在 `generated/legacy/` 下同样结构。
 
 ---
 
@@ -38,11 +43,11 @@ def _project(v):  return (dot(v, EX), dot(v, EY))
 
 ## 2. 每个面的处理
 
-`_mesh_faces(color, verts, faces, shiny)` 返回 `[(depth, [屏幕点], fill, edge)]`：
+`_mesh_faces(color, verts, faces, shiny=False, center=None)` 返回 `[(depth, [屏幕点], fill, edge)]`：
 
-1. **世界法线**（Newell）+ 朝外校准（与 GLB 同一套逻辑，`center` = 该 mesh 顶点均值）。
+1. **世界法线 + 朝外校准**：走 `geom.iter_world_faces(verts, faces, center)`（与 GLB 共用的共享面内核，见 03 篇 §3；`center` 缺省 = 该 mesh 世界坐标顶点均值）。重构前 render 自己写了一份 Newell/朝外/归一化，现已删除。
 2. **深度**：`depth = dot(面心, CAM)`。
-3. **背面剔除**：`facing = dot(n̂, CAM) > 0.01`。
+3. **背面剔除**：`facing = dot(n̂, CAM) > 0.01`（`FACE_EPS`）。
    ⚠️ 注释里特别强调：**先归一化再判阈值**，因为阈值是角度判据（≈cos 89.4°）。如果直接拿未归一化的 `n` 与 `CAM` 比较，小面（头、手指、耳朵、半径 0.012 的天线）因 `|n|` 太小会被整体误杀 —— 这是历史 bug。
 4. **光照**：
 
@@ -107,7 +112,7 @@ out = rgb_s.convert("RGBA"); out.putalpha(a_s)
 
 ```python
 xs, ys = 投影后全部顶点
-span  = max(max_x-min_x, max_y-min_y)
+span  = max(max_x-min_x, max_y-min_y) or 1.0     # 退化（单点/退化面）时不除零
 scale = cell*SS*(1-2*pad)/span
 ox    = cell*SS/2            - (min_x+max_x)/2 * scale
 oy    = cell*SS*(1-pad)      - max_y*scale
@@ -119,22 +124,29 @@ oy    = cell*SS*(1-pad)      - max_y*scale
 |---|---|---|
 | `span` 取**长边** | 正方形 cell 里等比缩放，留白在短边 | 不同朝向的单位不会被拉伸 |
 | 水平居中 | `ox` 让包围盒中心落在 cell 中心 | 转向时模型不会左右漂移（RTS 里漂移会被看成"抖动"） |
-| 底部对齐 + `pad` | `oy` 让最低点落在 `cell*(1-pad)`，即底部留 `pad` | 脚/轮触地线一致；`pivot=[0.5,1.0]` 才成立 |
-| 同一 `lock` 复用 | `anim_strip` 对整段动画求**并集**包围盒，再锁一次 | 否则每帧独立居中 → 走路时"原地踏步不位移"、爆炸时画面乱缩 |
+| 底部对齐 + `pad` | `oy` 让最高点落在 `cell*(1-pad)`，即底部留 `pad` | 脚/轮触地线一致；`pivot=[0.5,1.0]` 才成立 |
+| 同一 `lock` 复用 | `render_dirs` 对**所有方向的并集**求一次 lock；`anim_strip` 对整段动画求并集 | 换向/换帧时模型缩放不跳；否则每帧独立居中 → 走路时"原地踏步不位移"、爆炸时画面乱缩 |
 
 `pad` 默认 0.06（`render_unit`/`render_dirs`），`anim_strip` 默认 0.08（序列图更宽松）。
 
-**陷阱**：`render_dirs` 对**每个方向各自计算 lock**（每个方向是独立 `render_unit` 调用）。这保证每个方向都"撑满画面"（最大化分辨率利用），代价是**换向时模型会轻微缩放跳动**（例如坦克首尾方向的体积差）。若引擎对稳定性敏感，可用两阶段：
+**`render_dirs` 的两阶段（当前实现）**：
 
 ```python
-# 1) 先算所有方向的并集锁定
-faces = [f for k in range(dirs) for f in render._collect(unit, k*360/dirs, None)]
-lock = render._lock_of(faces, cell, pad)
-# 2) 每方向复用同一 lock
-tiles = [render._draw(render._collect(unit, k*360/dirs, None), lock, cell) for k in range(dirs)]
+pose = sample_anim(unit, anim_name, t) if anim_name else None
+parts = _world_parts(unit, pose)              # ① 世界坐标只算一次（所有方向复用）
+step  = 360.0 / dirs
+collected = [_collect_from_parts(parts, k * step) for k in range(dirs)]  # ② 逐方向只做绕 y 旋转
+union = [f for fs in collected for f in fs]
+lock  = _lock_of(union, cell, pad)            # ③ 所有方向的并集求一次 lock
+return [_draw(fs, lock, cell) for fs in collected]
 ```
 
-（这是当前**未实现**的可选项，属"想改就能改"的扩展点；改后 `main.py` 的 512 图会略有留白。）
+- 测试钉住：`_world_parts` 只调用 1 次、`_lock_of` 只调用 1 次（`tests/test_render.py:test_render_dirs_uses_one_shared_lock` / `test_render_dirs_walks_node_tree_once`）。
+- 因此 32→16→8→4 不只是"取偶数下标同源"，**换向时模型缩放也不跳**（旧实现是每个方向独立 `render_unit`，每向各自 lock → 换向时模型大小"呼吸"）。
+- 便捷入口 `_collect(unit, yaw_deg, pose)` 仍保留（内部 = `_world_parts` + `_collect_from_parts`），`anim_strip` 用它；`render_dirs` 不走它，避免重复算世界坐标。
+- 无可见面时 `render_unit` / `render_dirs` / `_collect` 都 `raise RenderError("无可见面（检查背面剔除与朝外校准）")`。
+
+**性能实测**（本机，`ra2_allies_grizzly`，512² tile、SS=3）：`_world_parts` ~0.002 s，`_collect_from_parts`（单方向）~0.01 s，`_lock_of` ~0.001 s；单 tile `_draw` 约 0.7 s（其中 `_bleed_rgb` 约 0.6 s），32 向整单位约 22–25 s。**旧实现单 tile ~6.4 s（其中 `_bleed_rgb` 约 6.5 s，占 97%）**。`_collect` 不是瓶颈（旧文档"32× 顶点变换是瓶颈"的说法已按实测更正）；世界坐标缓存仍然保留，因为它同时是"共享 lock 的并集"所需。
 
 ---
 
@@ -148,18 +160,22 @@ tiles = [render._draw(render._collect(unit, k*360/dirs, None), lock, cell) for k
 
 ```python
 # ① RGB 扩散（_bleed_rgb，12 次迭代，4 邻域）
-arr = np.array(img)
-known = arr[:,:,3] > 0
+# 重构后：只处理"未填色且 4 邻域至少有一个已填色"的前沿（frontier），
+# 逐前沿像素按 4 邻域累加（运算顺序与原全图实现一致 → 结果逐位相同）
 for _ in range(12):
-    weight, acc = 0, 0
-    for dy,dx in ((1,0),(-1,0),(0,1),(0,-1)):
-        weight += shift(known, dy,dx)
-        acc    += shift(rgb*known, dy,dx)
-    fill = (~known) & (weight > 0)
-    rgb[fill] = acc/weight; known |= fill
+    count = 上/下/左/右 四个方向的已填色邻域计数
+    frontier = (~known) & (count > 0)
+    if not frontier.any(): break
+    ys, xs = np.nonzero(frontier)
+    for dy, dx in ((1,0),(-1,0),(0,1),(0,-1)):
+        add = known[ys+dy, xs+dx]
+        weight += add; acc += rgb[ys+dy, xs+dx] * add
+    rgb[ys, xs] = acc / max(weight, 1e-6); known[ys, xs] = True
 ```
 
 把不透明像素的 RGB 向透明区扩散 12 圈（足够覆盖 3× 超采样的降采样核），**alpha 通道完全不动**。这样半透明边缘插值时取到的是"旁边的真实颜色"，不是黑。
+
+**为什么不是逐次全图扩散**：旧实现每轮对整幅 1536² 图做 4 次 shift + float 累加，单张 512 tile 约 6.5 s（占 97%）；但公式上每轮只有"与已知像素相邻的未填像素"会被写入，即只向外扩一圈。新实现只取这一圈前沿，代价从 O(iter·W·H) 降到 O(iter·周长)，**结果与旧实现逐位一致**（`tests/test_render.py:test_fast_bleed_matches_reference` 用重构前的全图实现做基准逐像素比对；`test_fully_opaque_and_fully_transparent_shortcut` 钉住两个短路分支）。实测 `_bleed_rgb` 本身 **7.5 s → 0.61 s（约 12×）**，整体单 tile 约 6.4 s → 0.7 s。
 
 ```python
 # ② RGB 与 alpha 分离缩放
@@ -170,7 +186,7 @@ out.putalpha(a_s)                             # 再合成
 
 如果直接 `img.resize()`（RGBA），PIL 走**预乘 alpha** 路径：它会先把 RGB 乘 alpha（透明区变 0），缩放，再反预乘——bleed 上去的颜色在透明区会被乘成 0，**暗边会回来**。分离缩放是唯一可靠的写法。
 
-⚠️ `_bleed_rgb` **依赖 numpy**。若环境没有 numpy：`_draw` 里 `import numpy as np` 会 ImportError，整个渲染失败（GLB 导出不受影响，因为它不渲染）。要么装 numpy，要么把 `_bleed_rgb` 改成纯 PIL 实现（会更慢）。
+⚠️ `_bleed_rgb` **依赖 numpy**（函数内延迟 `import numpy as np`）。若环境没有 numpy：`_draw` 会 ImportError，整个渲染失败（GLB 导出不受影响，因为它不渲染）。要么装 numpy，要么把 `_bleed_rgb` 改成纯 PIL 实现（会更慢）。
 
 ### 5.3 结果验证（肉眼即可）
 
@@ -186,24 +202,28 @@ out.putalpha(a_s)                             # 再合成
 
 单张。`anim_name=None` 时用**基础姿态**（节点 TRS 原值，不做动画采样）——这是 `dir_*.png` 的默认：静态待机姿势。
 
-### 6.2 `render_dirs(unit, dirs=32, ...) -> list[Image]`
+### 6.2 `render_dirs(unit, dirs=32, anim_name=None, t=0.0, cell=512, pad=0.06) -> list[Image]`
 
 ```python
-step = 360.0/dirs
-[render_unit(unit, yaw_deg=k*step, ...) for k in range(dirs)]
+validate_dirs(dirs)                           # 只接受 DIR_CHOICES = (4, 8, 16, 32, 64)
+parts = _world_parts(unit, pose)              # 世界坐标一次
+collected = [_collect_from_parts(parts, k*360/dirs) for k in range(dirs)]
+lock = _lock_of(union(collected), cell, pad)  # 全部方向并集，一次
+return [_draw(fs, lock, cell) for fs in collected]
 ```
 
-- 校验 `4 <= dirs <= 64`，否则 `ValueError("dirs 须为 4..64 的整数（常用 8/16/32）")`。
+- 非法 `dirs`（不是 `DIR_CHOICES` 里的 int）→ `raise RenderError("dirs 须为 (4, 8, 16, 32, 64) 之一，收到 …")`；CLI 的 `--dirs` 复用同一集合，`main._dirs_value` 把 `RenderError` 转成 `SystemExit`。
 - `yaw_deg = k*360/dirs`（见 02 篇 §2）：`k=0` 为 `+x` 前方。
-- **每张独立算 lock**（见 §4.2 陷阱）。
+- **所有方向共用同一个 lock**（见 §4.2 两阶段）。
+- 无可见面 → `RenderError`。
 
-### 6.3 `render_sheet(unit, cell=512, dirs=8, cols=None, gap=8)`
+### 6.3 `render_sheet(unit, cell=512, anim_name=None, t=0.0, dirs=8, cols=None, gap=8)`
 
-`cols` 默认：`4 if dirs <= 8 else 8`。8 向 = 4×2，16 向 = 8×2，32 向 = 8×4。
+`cols` 默认：`4 if dirs <= 8 else 8`。4 向 = 4×1，8 向 = 4×2，16 向 = 8×2，32 向 = 8×4，64 向 = 8×8。内部先 `render_dirs` 再 `sheet_of`。
 
 ### 6.4 `sheet_of(tiles, cols=4, gap=8)`
 
-通用拼板：`rows = ceil(len/cols)`，间距 `gap`，四周各留 `gap`。输出 RGBA 透明底。
+通用拼板：`rows = ceil(len/cols)`，间距 `gap`，四周各留 `gap`。输出 RGBA 透明底。**`main._emit` 直接用它复用 `render_dirs` 已渲染的 tile**（`sheet = sheet_of(tiles, cols=4 if dirs <= 8 else 8)`），不再调 `render_sheet` 二次渲染（旧实现是 2× 白给开销）。
 
 ### 6.5 `anim_strip(unit, anim_name, frames=6, yaw_deg=45.0, cell=384, pad=0.08, gap=6)`
 
@@ -219,6 +239,7 @@ tiles = [_draw(fs, lock, cell) for fs in collected]
 - `frames=6` → 采样 0%, 20%, 40%, 60%, 80%, 100%（**含末帧**，所以循环动画首末帧看起来相同）。
 - `yaw_deg=45`：斜 45° 观察，最容易看出前后腿/车轮相位。
 - `main.py` 只在 `--anim` 时生成，且跳过 `Idle`（`action = [a for a in anims if a != "Idle" and spec] or ["Idle"]`），文件名 `<unit>_<Clip>.png`。
+- `anim_strip` 仍走 `_collect`（每帧一次 `_world_parts`）——它本来就是逐帧采样、帧间姿态不同，没有"32 方向复用"的余地；共享的是**整段并集 lock**。
 
 ---
 
@@ -228,12 +249,12 @@ tiles = [_draw(fs, lock, cell) for fs in collected]
 |---|---|---|
 | 无 z-buffer（painter） | 穿插面绘制顺序错误 | 避免深度交叉；拆小面片（§3） |
 | 逐面平直着色 | 曲面有可见棱（球、loft） | 提高段数；或接受 RA2 硬朗风格 |
-| 每方向独立 lock | 换向时轻微缩放跳动 | 需要时改成全局 lock（§4.2 代码片段） |
 | 无阴影/无环境光遮蔽 | 底部没有"贴地"感 | `edge` 描边 + 引擎侧画阴影（本项目刻意移除阴影管线） |
 | 无透视 | 近大远小不存在 | 设计如此（等轴测） |
 | 依赖 numpy | 无 numpy 时渲染直接失败 | 装 numpy 或改写 bleed |
 | 只支持绕 y 旋转的相机 | 不能出俯视图/仰视图 | 改 `CAM`（但 `EY` 推导依赖 up=+y 与 45° 对称，需同步改） |
-| 面数为性能瓶颈 | 32 向 × 每向 3× 超采样 × 全局面 | 减 `cell`、减 `SS`、只渲关键方向 |
+| `_bleed_rgb` 是渲染瓶颈 | 单 tile 约 0.6 s（占 ~85%），32 向整单位约 22–25 s | 减 `cell`/减 `SS`、只渲关键方向；或进一步做增量/并行（当前未做） |
+| 开壳/偏心多体的朝外校准 | 缺面或整片翻向内侧 | 共享面内核的已知局限（03 篇 §3.2）；拆件/避免 `arc` 壳 |
 
 ---
 
@@ -246,8 +267,9 @@ tiles = [_draw(fs, lock, cell) for fs in collected]
 | 更强的金属感 | `SPEC_STRENGTH` ↑ / `SPEC_POWER` ↑（更锐） | 只影响 `shiny=True` 的件 |
 | 描边更重 | `edge = ... * 0.58` 调低（更黑） | 太黑会脏；RTS 里描边帮助辨识 |
 | 更大的留白 | `pad` ↑ | 单位占比变小、有效分辨率下降 |
-| 更平滑的边缘 | `SS` 3 → 4（内存 +78%） | 构建变慢 |
+| 更平滑的边缘 | `SS` 3 → 4（内存 +78%） | 构建变慢（`_bleed_rgb` 与 `_draw` 的像素量都随 SS² 增长） |
 | 俯视角更陡 | `_H` ↑（如 1.8 → 53°） | 更接近俯视，正面细节减少；需重导全部 sprite（GLB 不受影响） |
 | 更像"斜 30°" | `_D` ↑ / `_H` ↓ | 同上 |
+| 方向密度 | `--dirs 4/8/16/32/64` | 只接受 `DIR_CHOICES` 里的 2 的幂；64→32→16→8→4 取偶数下标同源 |
 
 **凡是改 `CAM/EX/EY` 的都必须重跑全部 sprite**：sprite 是像素资产，GLB 不含相机信息。

@@ -92,7 +92,7 @@ redelert-assets/
 ├─ units/                          # 【外部参考】单位照片，命名 = 单位名（当前仓库/工作区未包含）
 ├─ proc/                           # 生成器源码（本目录）
 │  ├─ __init__.py        (34 行)   # 全局约定速查（坐标/命名/三轨契约/sprites/几何）—— 改代码前先读
-│  ├─ rts.py            (126 行)   # ★RTS 契约层：finalize/infer_meta/infer_unit_type/normalize_walk/
+│  ├─ rts.py            (129 行)   # ★RTS 契约层：finalize/infer_meta/infer_unit_type/normalize_walk/
 │  │                               #   fire_auto + SPEED_BY_TYPE/CYCLE_DISTANCE_BY_TYPE/WALK_DURATION/ContractError
 │  ├─ geom.py           (256 行)   # 8 原语 + transformed/mirrored_z/merge + 共享面内核
 │  │                               #   (newell_normal/centroid/iter_world_faces/iter_faces)
@@ -100,7 +100,7 @@ redelert-assets/
 │  │                               #   anim_duration/anim_extras、AnimationSet/UnitMeta 类型
 │  ├─ units.py          (534 行)   # 6 个写实比例 legacy 单位 + 建模助手(_put/_hang/_aim_rot/_ik_pose)
 │  ├─ ra2_units.py     (1035 行)   # 59 个 RA2 单位 + 通用零件(_tracked_hull→Hull/_wheel_row/_turret_node…)
-│  ├─ glb.py            (579 行)   # GLB 导出/校验：weld/auto-smooth/三平面UV/静态烘焙/
+│  ├─ glb.py            (580 行)   # GLB 导出/校验：weld/auto-smooth/三平面UV/静态烘焙/
 │  │                               #   blake2b primitive 缓存/verify_glb
 │  ├─ render.py         (288 行)   # 斜轴软光栅：投影/光照/painter/超采样/RGB bleed/共享 lock/拼板
 │  ├─ main.py           (190 行)   # 批处理入口：GLB + N 向 sprite + meta.json (+ --anim 序列图)
@@ -179,7 +179,7 @@ redelert-assets/
 | 动画 clip 组合（59 RA2） | `Idle/Walk/Fire` ×46、`Idle/Fire` ×6、`Fire` ×5、`Walk/Fire` ×2 |
 | unitType 分布（59 RA2） | tracked 14、wheeled 5、infantry 15、dog 2、air 6、sea 6、building 11 |
 | bufferView 4 字节对齐 | `glb.add_view` 强制补齐 + `verify_glb` 逐个校验（不再依赖"索引数恒为偶"） |
-| 外部校验（可选） | `node tools/validate_glb.mjs`：64 个文件 errors=0 / warnings=0（当时最后一个 legacy 还在生成；当前 59+6=65 个文件已就位） |
+| 外部校验（可选） | `node tools/validate_glb.mjs`：59 RA2 + 6 legacy = 65 个文件 errors=0 / warnings=0 |
 
 示例（`ra2_allies_grizzly.glb`，67,956 B）：
 

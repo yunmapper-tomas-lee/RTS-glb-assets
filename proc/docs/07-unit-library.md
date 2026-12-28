@@ -1,6 +1,8 @@
 # 07 · 单位库：照片 → 手拼几何的完整配方
 
-本篇是"照着 `units/` 照片把单位拼出来"的操作手册。`ra2_units.py` 的 1083 行 = **21 个配色常量 + 20 个助手 + 59 个单位构造函数**，结构固定，照抄骨架即可扩产。
+本篇是"照着 `units/` 照片把单位拼出来"的操作手册。`ra2_units.py` 的 1035 行 = **20 个配色常量 + 13 个助手（含 `Hull` 与注册扫描 `_lazy_all`）+ 59 个单位构造函数**，结构固定，照抄骨架即可扩产。`units/` 照片是建模时的**外部输入**，当前仓库/工作区未包含（构建只读代码，不需要照片）。
+
+> 契约部分已收敛到 `proc/rts.py`：`finalize` / `infer_meta` / `infer_unit_type` / `normalize_walk` / `fire_auto` 与 `SPEED_BY_TYPE` / `CYCLE_DISTANCE_BY_TYPE` / `WALK_DURATION` / `ContractError`。本篇只讲"怎么拼"和"拼完怎么过契约"，契约语义以 02 篇为准。
 
 ---
 
@@ -21,9 +23,9 @@
    薄片用 prism（凸！）；扭曲盒用 hexa；单侧件用 mirrored_z
 
 ④ 写动画
-   Idle（不许动 turret）→ Walk/Move（轮 -z 转 / 腿反相）→ Fire（靠 _fire_auto）
+   Idle（不许动 turret）→ Walk/Move（轮 -z 转 / 腿反相）→ Fire（靠 rts.fire_auto 自动补）
 
-⑤ 出口 _finalize → 门禁 build_ra2 → 对称审计 check_symmetry → 出图验收（--anim）
+⑤ 出口 finalize → 门禁 build_ra2 → 对称审计 check_symmetry → 出图验收（--anim）
 ```
 
 **尺寸换算表**（从代码里的真实数值反推，可直接当标尺）：
@@ -31,7 +33,7 @@
 | 对象 | 典型尺寸（格） | 例子 |
 |---|---|---|
 | 主战坦克车体 | 3.1 × 1.5 × 0.44 | `_tracked_hull(3.1, 1.5, 0.44)` |
-| 坦克炮塔 | 1.5 × 1.3 × 0.5 | `_turret_node(root, (0.05,0.96,0), (1.5,1.3), 0.5)` |
+| 坦克炮塔 | 1.5 × 1.3 × 0.5 | `_turret_node(hull.root, (0.05, hull.deck_y + 0.02, 0), (1.5,1.3), 0.5)` |
 | 炮管 | 长 1.9，半径 0.055 | `_barrel(t, 1.9, 0.055)` |
 | 负重轮 | 半径 0.2，厚 0.3 | `_wheel_row(..., r=0.2, thick=0.3)` |
 | 卡车/轮式 | 2.9 × 1.5 × 0.7 车厢 | `build_ra2_allies_truck` |
@@ -46,7 +48,7 @@
 
 ---
 
-## 2. 配色常量（`ra2_units.py:20-40`）
+## 2. 配色常量（`ra2_units.py` 顶部）
 
 | 常量 | 十六进制 | RGB | 用途 |
 |---|---|---|---|
@@ -75,7 +77,7 @@
 
 ---
 
-## 3. 助手函数（`ra2_units.py:43-154`）
+## 3. 助手函数（`ra2_units.py`）
 
 | 函数 | 作用 | 关键行为 |
 |---|---|---|
@@ -83,27 +85,43 @@
 | `_loft(sections, segments=12)` | 薄封装 `geom.loft` | 输入 `[(x, half_y, half_z)]` |
 | `_spin_anim(names, cycles=1, dur=0.7)` | 轮子滚动 | `{n: {"rz": [(0,0),(dur,-360*cycles)]}}` |
 | `_turret_idle(bob_node="hull", extra=None)` | 标准 Idle | 根节点 `ty` 呼吸；**不动 turret** |
-| `_fire_auto(root)` | 自动 Fire | 见下表 |
-| `_normalize_walk(spec, target=0.7)` | Walk 时间归一 | 所有通道 `t *= 0.7/dur`，值不变 |
-| `_infer_meta(name, root, anims)` | 推断 unitType/speed/cycle | 顺序敏感的节点名判定（02 篇 §5.2） |
-| `_finalize(name, root, anims)` | 唯一出口 | Move→Walk、补空 Walk、补 Fire、归一 Walk、填 meta |
+| `Hull`（dataclass） | `_tracked_hull` 的返回值 | `root / wheels / deck_y / half_z / skirt_z`（基准面） |
+| `_tracked_hull(...)` | 履带底盘 | 车体 + 履带 + 18 个轮 + 侧裙，返回 `Hull` |
+| `_turret_node(root, pos, ...)` | 炮塔节点 | `pos` **必填**（调用方用 `hull.deck_y + 0.0x`） |
+| `_barrel(parent, ...)` | 炮管节点 | 固定名 `barrel`，三件套圆柱 |
+| `_wheel_row(root, side, xs, z, ...)` | 一排轮子 | 返回 `wheel_{side}{i}` 名字列表 |
+| `_tracks(root, half_z, length)` | 上下履带段 + 前后包边 | y 取 `_TRACK_*` 基准 |
+| `_wing_pair(root, points, t, color)` | 水平翼面成对 | prism → rot x=90° → `mirrored_z` |
+| `_simple_infantry(name, colors, ...)` | 简化步兵 | 内部已 `finalize`，返回 `Unit` |
+| `_dog(name, coat)` | 简化狗 | 内部已 `finalize`，返回 `Unit` |
 
-### 3.1 `_fire_auto(root)` 的全部规则（按检查顺序）
+**契约函数在 `rts.py`，不在 `ra2_units.py`**（`ra2_units.py` 只 `from .rts import finalize`，契约助手已全部收归契约层）：
+
+| 函数 | 作用 | 关键行为 |
+|---|---|---|
+| `rts.fire_auto(root)` | 自动 Fire | 按节点名派生，见 §3.1 |
+| `rts.normalize_walk(spec, target=WALK_DURATION)` | Walk 时间归一 | 全通道 `t *= 0.7/dur`，值不变，见 §3.2 |
+| `rts.infer_unit_type(name, root)` | 推断 unitType | 顺序敏感的节点名判定（02 篇 §5.2） |
+| `rts.infer_meta(name, root, anims, *, unit_type=None, speed=None, cycle=None)` | 推断 meta | 显式参数优先于推断/查表 |
+| `rts.finalize(name, root, anims, *, unit_type=None, speed=None, cycle=None)` | 唯一出口 | Move→Walk、补空 Walk、补 Fire、归一 Walk、填 meta、校验通道引用 |
+
+### 3.1 `rts.fire_auto(root)` 的全部规则（按检查顺序）
 
 ```python
+names = [n.name for n in root.walk()]
 barrels = [n for n in names if n == "barrel" or n.startswith("barrel")]   # barrel / barrel1 / barrel-1
-for b in barrels:      b.tx = [(0,0),(0.07,-0.16),(0.28,0)], b.rz = [(0,0),(0.07,3.0),(0.28,0)]
-if "turret" in names:  turret.ry = [(0,0),(0.09,2.5),(0.3,0)]
-if "arm_r" in names:   arm_r.rx = [(0,0),(0.08,-14),(0.3,0)]; root.ty = [(0,0),(0.08,-0.015),(0.28,0)]
-if "leg_fl" in names:  body.tx = [(0,0),(0.1,0.14),(0.32,0)]; leg_fl/leg_fr.rx = [(0,0),(0.1,-25),(0.3,0)]
-if "rail" in names:    rail.rz = [(0,-12),(0.14,-24),(0.4,-12)]
-if "drill" in names:   drill.rx = [(0,0),(0.25,360),(0.5,720)]
-if not fire:           root.rx = [(0,0),(0.08,1.5),(0.3,0)], root.ty = [(0,0),(0.1,-0.02),(0.3,0)]
+for b in barrels:      fire[b] = {"tx": [(0,0),(0.07,-0.16),(0.28,0)], "rz": [(0,0),(0.07,3.0),(0.28,0)]}
+if "turret" in names:  fire["turret"] = {"ry": [(0,0),(0.09,2.5),(0.3,0)]}
+if "arm_r" in names:   fire["arm_r"] = {"rx": [(0,0),(0.08,-14),(0.3,0)]}; fire[root.name] = {"ty": [(0,0),(0.08,-0.015),(0.28,0)]}
+if "leg_fl" in names:  fire["body"] = {"tx": [(0,0),(0.1,0.14),(0.32,0)]}; fire[leg_fl/leg_fr] = {"rx": [(0,0),(0.1,-25),(0.3,0)]}
+if "rail" in names:    fire["rail"] = {"rz": [(0,-12),(0.14,-24),(0.4,-12)]}
+if "drill" in names:   fire["drill"] = {"rx": [(0,0),(0.25,360),(0.5,720)]}
+if not fire:           fire[root.name] = {"rx": [(0,0),(0.08,1.5),(0.3,0)], "ty": [(0,0),(0.1,-0.02),(0.3,0)]}
 ```
 
 设计含义：**开火表现按"该单位有什么部件"自动派生**，不需要每个单位手写 Fire。注意这里写的是 `root`（传入的根节点）而非固定名，所以建筑/飞机/狗都适配。
 
-### 3.2 `_normalize_walk(spec, target=0.7)`
+### 3.2 `rts.normalize_walk(spec, target=WALK_DURATION)`
 
 ```python
 dur = max(所有通道末帧时间)
@@ -117,31 +135,43 @@ k = 0.7 / dur
 
 ---
 
-## 4. 通用零件（`ra2_units.py:156-281`）
+## 4. 通用零件（`ra2_units.py`）
 
-### 4.1 `_tracked_hull(length=3.1, width=1.5, h=0.44, body=A_BODY, dark=A_DARK, tread=RUBBER) -> (root, wheels)`
+### 4.1 `_tracked_hull(length=3.1, width=1.5, h=0.44, body=A_BODY, dark=A_DARK, tread=RUBBER) -> Hull`
 
-一次生成"车体 + 履带 + 14 负重轮 + 4 惰/主轮 + 侧裙"，返回根节点与 **18 个轮节点名**（直接喂 `_spin_anim`）。
+一次生成"车体 + 履带 + 14 负重轮 + 4 惰/主轮 + 侧裙"，返回 `Hull(root, wheels, deck_y, half_z, skirt_z)`；`wheels` 是 **18 个轮节点名**（直接喂 `_spin_anim`）。
 
 ```python
 root = Node("hull")
-_put(root, geom.frustum((length,width), (length*0.88, width*0.82), h), body, (0, 0.72, 0))
-_put(root, geom.wedge((0.42, h, width*0.95)), body, ( length*0.52, 0.72, 0))          # 首上斜甲
-_put(root, geom.wedge((0.35, h, width*0.95)), body, (-length*0.54, 0.72, 0), (0,180,0))# 尾斜甲
+_put(root, geom.frustum((length,width), (length*0.88, width*0.82), h), body, (0, _HULL_CENTER_Y, 0))
+_put(root, geom.wedge((0.42, h, width*0.95)), body, ( length*0.52, _HULL_CENTER_Y, 0))          # 首上斜甲
+_put(root, geom.wedge((0.35, h, width*0.95)), body, (-length*0.54, _HULL_CENTER_Y, 0), (0,180,0))# 尾斜甲
 half_z = width*0.53
 _tracks(root, half_z, length)
 xs = _linspace(-length*0.38, length*0.38, 7)      # 7 个负重轮，轮距 0.76·length/6
 wl = _wheel_row(root, "l", xs,  half_z)
 wr = _wheel_row(root, "r", xs, -half_z)
-# + wheel_idler_{l,r} @ x=+length*0.52, z=±half_z, y=0.42
+# + wheel_idler_{l,r} @ x=+length*0.52, z=±half_z, y=_IDLER_Y
 # + wheel_sprocket_{l,r} @ x=-length*0.52
-# + 侧裙 box((length*0.98, 0.24, 0.035)) @ z=±(half_z+0.18)
+# + 侧裙 box((length*0.98, 0.24, _SKIRT_THICKNESS)) @ z=±(half_z + _SKIRT_OUTSET)
+return Hull(root=root, wheels=wl + wr + extra_names,
+            deck_y=round(_HULL_CENTER_Y + h / 2, 6), half_z=half_z, skirt_z=half_z + _SKIRT_OUTSET)
 ```
 
+底盘魔法数集中为模块常量，调用方不再抄数字：
+
+| 常量 | 值 | 用途 |
+|---|---|---|
+| `_HULL_CENTER_Y` | 0.72 | 车体中心 y（不随 h 变） |
+| `_TRACK_TOP_Y` / `_TRACK_BOTTOM_Y` / `_TRACK_END_Y` | 0.62 / 0.02 / 0.26 | 上下履带段 / 前后包边中心 y |
+| `_SKIRT_Y` / `_SKIRT_OUTSET` / `_SKIRT_THICKNESS` | 0.52 / 0.18 / 0.035 | 侧裙高度 / 外移 / 厚度 |
+| `_WHEEL_RADIUS` / `_IDLER_Y` | 0.2 / 0.42 | 负重轮半径 / 惰轮主动轮 y |
+
 要点：
-- 车体中心固定 `y=0.72`，**不随 h 变**——所以 h 越大车体越"高腰"，履带区仍在下半。想让车体低矮就调 h，不要动 0.72（否则侧裙/轮子会错位）。
-- 侧裙在轮子外侧 `half_z+0.18`，遮住轮子上半，是 RA2 坦克的重要识别特征。
-- 惰轮/主动轮 y=0.42（比负重轮 0.2 高），形成履带前倾后倾的轮廓。
+- 车体中心固定 `_HULL_CENTER_Y = 0.72`，**不随 h 变**——所以 h 越大车体越"高腰"，履带区仍在下半。想让车体低矮就调 h，不要动 0.72（否则侧裙/轮子会错位）。
+- 调用方用 `hull.root`、`hull.wheels`、`hull.deck_y + 0.0x` 这类基准面相对值；`deck_y = _HULL_CENTER_Y + h/2`（如 h=0.44 → 0.94）。
+- 侧裙在轮子外侧 `half_z + _SKIRT_OUTSET`（`skirt_z`），遮住轮子上半，是 RA2 坦克的重要识别特征。
+- 惰轮/主动轮 y=`_IDLER_Y`（0.42，比负重轮 0.2 高），形成履带前倾后倾的轮廓。
 
 ### 4.2 `_wheel_row(root, side, xs, z, r=0.2, thick=0.3, tire=TIRE, hub=A_DARK, spoke=True)`
 
@@ -160,14 +190,14 @@ for i, x in enumerate(xs):
 
 每侧 4 个 box：上履带段 `y=0.62`、下履带段 `y=0.02`、前后竖直包边 `x=±(length/2+0.06)`（高 0.46，中心 `y=0.26`）。负重轮夹在两段之间**外露**，这是"轮子看得见"的关键（不是把履带画成整条黑箱）。
 
-### 4.4 `_turret_node(root, pos=(0.05,0.96,0), size=(1.5,1.3), h=0.5, color=A_BODY)`
+### 4.4 `_turret_node(root, pos, size=(1.5,1.3), h=0.5, color=A_BODY)` — `pos` 必填
 
 ```python
 t = root.add(Node("turret", pos=pos))
 _put(t, geom.frustum(size, (size[0]*0.82, size[1]*0.8), h), color, (0, h/2, 0))
 ```
 
-只给"底座台体"，上面的楔形/尾舱/舱盖/瞄镜由各单位自己加。**节点名固定 `turret`**，`pos` 的 y 要落在车体顶上（hull 顶 = 0.72+0.44/2 = 0.94，故默认 0.96）。
+只给"底座台体"，上面的楔形/尾舱/舱盖/瞄镜由各单位自己加。**节点名固定 `turret`**；`pos` 由调用方用 `hull.deck_y` 推出来（如 `(0.1, hull.deck_y + 0.03, 0)`），不再记绝对高度（旧写法 `_turret_node(root, (0.1, 1.0, 0), ...)` 已过时——`root` 也不是 `_tracked_hull` 的返回值了，要用 `hull.root`）。
 
 ### 4.5 `_barrel(parent, length=1.9, r=0.055, color=GUN, pos=(1.3,0.22,0))`
 
@@ -178,7 +208,7 @@ _put(b, geom.cylinder(r*1.35, length*0.42, 8, "x"), color, (length*0.36, 0, 0), 
 _put(b, geom.cylinder(r*1.5,  0.2,         8, "x"), color, (length*0.12, 0, 0), shiny=True)  # 抽气装置
 ```
 
-节点名固定 `barrel`；多管用 `barrel1`/`barrel-1`（`_fire_auto` 用 `startswith("barrel")` 匹配）。`pos` 是**炮塔前端**（x≈1.3），三个圆柱都沿 `+x` 再偏移，所以炮口在 x ≈ 1.3+0.48·1.9。
+节点名固定 `barrel`；多管用 `barrel1`/`barrel-1`（`rts.fire_auto` 用 `startswith("barrel")` 匹配）。`pos` 是**炮塔前端**（x≈1.3），三个圆柱都沿 `+x` 再偏移，所以炮口在 x ≈ 1.3+0.48·1.9。
 
 ### 4.6 `_wing_pair(root, points, t, color, offset=(0,0,0))`
 
@@ -217,22 +247,22 @@ extra(root)                                        # 单位专属加件（背包
 
 ---
 
-## 5. 五类配方
+## 5. 七类配方
 
 ### 5.1 履带车辆（14 个）—— 最标准，优先抄这个
 
 ```python
 def build_ra2_<faction>_<unit>():
-    root, wheels = _tracked_hull(3.35, 1.62, 0.5, S_BODY, S_DARK)     # 尺寸按吨位调
-    t = _turret_node(root, (0.1, 1.0, 0), (1.65, 1.4), 0.55, S_BODY)
+    hull = _tracked_hull(3.35, 1.62, 0.5, S_BODY, S_DARK)             # 尺寸按吨位调
+    t = _turret_node(hull.root, (0.1, hull.deck_y + 0.03, 0), (1.65, 1.4), 0.55, S_BODY)
     _put(t, geom.wedge((0.6, 0.5, 1.0)), S_BODY,  (1.05, 0.25, 0))    # 前斜甲
     _put(t, geom.box((0.5, 0.38, 1.1)),  S_BODY,  (-1.0, 0.2, 0))     # 尾舱
     _barrel(t, 2.1, 0.065)                                            # 炮管
     anims = {
         "Idle": _turret_idle("hull", {"barrel": {"rz": [(0,0),(2.5,-1.5),(5,0)]}}),
-        "Move": {"hull": {"ty": [(0,0),(0.18,0.025),(0.36,0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0,0),(0.18,0.025),(0.36,0)]}, **_spin_anim(hull.wheels)},
     }
-    return _finalize("ra2_soviet_rhino", root, anims)
+    return finalize("ra2_soviet_rhino", hull.root, anims)
 ```
 
 变形清单（原始代码里真实存在的变体）：
@@ -244,9 +274,10 @@ def build_ra2_<faction>_<unit>():
 | 长身管火炮 | `_turret_node` 后手写 `Node("barrel")` + 2.6 长炮管 | `ra2_allies_artillery` |
 | 晶体武器（无炮管） | `prism` 三角晶体 + `CRYSTAL` + shiny | `prism_tank` |
 | 工程臂 | `root.add(Node("arm"))` + `YELLOW` 吊臂 | `ra2_allies_mcv`、`repair_vehicle` |
-| 采矿铲 | `Node("scoop")` + `_fire_auto`/Idle 摆动 | `chrono_miner`、`war_miner` |
+| 采矿铲 | `Node("scoop")` + Idle 摆动 | `chrono_miner` |
+| 武装采矿车钻头 | `Node("drill")` + `rts.fire_auto` 的 drill 规则 | `war_miner` |
 | 防空多管 | `turret` 内两个 `cylinder(...,"x")` 带 `(0,0,22)` 仰角 | `flak_track`、`flak_cannon` |
-| 火箭发射轨 | `Node("rail")` + `_fire_auto` 的 rail 规则 | `v3_launcher` |
+| 火箭发射轨 | `Node("rail")` + `rts.fire_auto` 的 rail 规则 | `v3_launcher` |
 
 ### 5.2 轮式车辆（5 个）
 
@@ -262,7 +293,7 @@ anims = {"Idle": {}, "Move": {"hull": {"ty": [...]}, **_spin_anim(wl+wr)}}
 
 轮式 = `wheel_l*`/`wheel_r*` 但**没有** `wheel_idler`（否则会被判成 tracked）。轮半径 0.28–0.3，比负重轮大。
 
-### 5.3 飞机（5 个）—— 机身 `loft` + 翼 `_wing_pair`
+### 5.3 飞机（6 个）—— 机身 `loft` + 翼 `_wing_pair`
 
 ```python
 root = Node("root")                        # 飞机根节点通常叫 root
@@ -276,11 +307,12 @@ anims = {"Idle": {"root": {"ty": [(0,0),(1.5,0.025),(3,0)]}},
          "Move": {"root": {"ry": [(0,0),(0.8,2),(1.6,0)]}}}         # 横滚式"飞行"
 ```
 
-- **不写 `walkCycleDistance`**（`_CYCLE` 无 air）→ 引擎速率 1.0。
+- **不写 `walkCycleDistance`**（`rts.CYCLE_DISTANCE_BY_TYPE` 无 air）→ 引擎速率 1.0。
 - 直升机（`nighthawk`）用 `Node("rotor")` + `ry 0→360`；`rotor` 是 air 判定关键词。
 - 飞艇（`kirov`）用**放样艇囊** + 吊舱 + 尾翼，靠节点名关键词 `kirov` 判 air。
+- 恐怖机器人（`terror_drone`）无 `rotor`，靠 `finalize(..., unit_type="air")` 显式覆盖（§6）。
 
-### 5.4 舰船（5 个）—— 船体 `_loft` + 上层建筑
+### 5.4 舰船（6 个）—— 船体 `_loft` + 上层建筑
 
 ```python
 root = Node("root")
@@ -293,10 +325,10 @@ anims = {"Idle": {"root": {"ty": [(0,0),(2.2,0.025),(4.4,0)]}},      # 随浪起
          "Move": {"root": {"ty": [(0,0),(1.1,0.035),(2.2,0)]}}}
 ```
 
-- 判定靠**名字关键词**：`sub` / `dreadnought` / `carrier` / `destroyer` / `sea_scorpion`。新船名必须含其中之一，否则会被判成 `building`（速度 0）。
+- 判定靠**名字关键词**：`sub` / `dreadnought` / `carrier` / `destroyer` / `sea_scorpion`。新船名必须含其中之一，否则会被判成 `building`（速度 0）；`squid` 例外，走 `unit_type="sea"` 覆盖（§6）。
 - 船体 y 偏移 0.1–0.15，让水线以下部分沉下去。
 
-### 5.5 建筑（11 个）—— 零动画，`base` 根节点
+### 5.5 建筑（11 个）—— 零/极简动画，`base` 根节点
 
 ```python
 root = Node("base")
@@ -340,99 +372,123 @@ def build_ra2_soviet_yuri():
 
 ---
 
-## 6. 元数据推断的两个已知误判（要改就改 `_infer_meta`）
+## 6. 元数据推断：两个历史误判已修复 + 如何新增覆盖
 
-| 单位 | 期望 | 实际（实测 GLB extras） | 原因 |
-|---|---|---|---|
-| `ra2_soviet_squid` | sea | `building` / speed 0 | 节点名 `body/arm0..5`，名字不含 sea 关键词 |
-| `ra2_soviet_terror_drone` | air | `building` / speed 0 | 节点名 `body/leg0..3`，无 `rotor`，名字无 air 关键词 |
-
-修法（二选一）：
-1. 给节点改名（`leg0`→`rotor0`）—— 会改变量名与动画 spec，**谨慎**；
-2. 在 `_infer_meta` 的 air/sea 关键词元组里加 `"squid"` / `"terror_drone"`（最小改动，但 `_infer_meta` 用 `name` 变量，已包含完整单位名）：
+`squid` / `terror_drone` 曾经被误判为 `building`（speed 0）。**现在两者都已修复**，而且不是靠往关键词表里加字符串，而是在出口显式传 `unit_type=`（`ra2_units.py:build_ra2_soviet_squid` / `build_ra2_soviet_terror_drone`）：
 
 ```python
-elif any(k in name for k in ("black_eagle","harrier","mig","kirov","nighthawk","terror_drone")): t = "air"
-elif any(k in name for k in ("sub","dreadnought","carrier","destroyer","sea_scorpion","squid")): t = "sea"
+return finalize("ra2_soviet_squid", root, anims, unit_type="sea")
+return finalize("ra2_soviet_terror_drone", root, anims, unit_type="air")
 ```
 
-注意 `"squid"` 若加到 air 之前会被 air 捕获——**顺序即优先级**。
+| 单位 | 旧（重构前） | 现在（实测 GLB extras） | 为什么需要覆盖 |
+|---|---|---|---|
+| `ra2_soviet_squid` | `building` / speed 0 | `sea` / 2.6 | 节点是 `body/arm0..5`，名字不含 sea 关键词 |
+| `ra2_soviet_terror_drone` | `building` / speed 0 | `air` / 9.0 | 节点是 `body/leg0..3`，无 `rotor`，名字无 air 关键词 |
+
+`tests/test_assets.py:test_known_type_overrides` 钉住这两个期望类型。
+
+**新增覆盖的标准做法**：在 builder 出口传 `unit_type=`，不要往 `rts.infer_unit_type` 的关键词表里塞单位名。
+
+```python
+return finalize("ra2_<faction>_<unit>", root, anims, unit_type="sea")   # 关键词猜不到时的唯一推荐逃生口
+```
+
+`finalize` 还接受 `speed=` 与 `cycle=`（覆盖查表值）；不传时按 `rts.SPEED_BY_TYPE` / `rts.CYCLE_DISTANCE_BY_TYPE` 查表。覆盖只影响这一个单位，改关键词表则会改变所有命中该关键词的单位——这是"特例走参数"而不是"改推断"的原因（02 篇 §5.2）。
+
+> 命名关键词仍可用于**新类型**：`leg_fl`→dog、`leg_l`→infantry、`wheel_idler*`→tracked、`wheel*`→wheeled、`rotor`/`black_eagle`/`harrier`/`mig`/`kirov`/`nighthawk`→air、`sub`/`dreadnought`/`carrier`/`destroyer`/`sea_scorpion`→sea；都不命中则兜底 `building`。
 
 ---
 
-## 7. 全量清单（59 RA2 + 6 legacy，全部为 `generated/glb` 实测值）
+## 7. 全量清单（59 RA2 + 6 legacy，实测值）
 
-列说明：`type/speed/cycle` 来自 GLB `extras`；`clips` 为实际导出的 clip；`T/W`= 是否有 `turret` 节点 / `wheel_*` 节点数；`nd/pr/v/t/kB` = 节点数 / primitive 数 / 顶点 / 三角 / 体积。
+列说明：`type/speed/cycle` 来自 GLB `extras`（即 `unit.meta`）；`clips` 为实际导出的 clip（空 spec 不导出）；`T/W`= 是否有 `turret` 节点 / `wheel_*` 节点数；`nd/pr/v/t/kB` = 节点数 / primitive 数 / **去重顶点数** / **去重三角数** / 体积（KB，四舍五入）。
 
-### 7.1 盟军系（可动单位共 22 个；5 个盟军建筑列在 7.2）
+> 口径：`v/t` 按"同一份共享几何只算一次"统计（primitive 共享会复用 accessor，例如 18 个轮子只算一份）；若按每个 primitive 累加，`ra2_allies_grizzly` 是 3396 顶点 / 1928 三角。全量 59 个 RA2 GLB 合计 **2,680,368 B ≈ 2.6 MB**（单文件 7–85 KB）。`unitType` 分布：infantry 15、tracked 14、building 11、air 6、sea 6、wheeled 5、dog 2。`turret` 节点 14 个单位有、`wheel_*` 19 个单位有。
+
+### 7.1 盟军系 27 个（可动 22 + 建筑 5）
 
 | unit | type | spd | cyc | clips | T | W | nd | pr | v | t | kB |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| ra2_allies_grizzly | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 22 | 40 | 3396 | 1928 | 66 |
-| ra2_allies_artillery | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 40 | 3274 | 1872 | 60 |
-| ra2_allies_tank_destroyer | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 38 | 3244 | 1856 | 56 |
-| ra2_allies_prism_tank | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 20 | 39 | 3198 | 1808 | 54 |
-| ra2_allies_mirage | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 39 | 3294 | 1864 | 60 |
-| ra2_allies_mcv | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 40 | 3204 | 1808 | 56 |
-| ra2_allies_ifv | wheeled | 3.8 | 1.88 | Idle/Walk/Fire | 1 | 8 | 10 | 19 | 1494 | 848 | 28 |
-| ra2_allies_chrono_miner | wheeled | 3.8 | 1.88 | Idle/Walk/Fire | 0 | 8 | 10 | 19 | 1464 | 828 | 27 |
-| ra2_allies_repair_vehicle | wheeled | 3.8 | 1.88 | Idle/Walk/Fire | 0 | 8 | 10 | 19 | 1512 | 856 | 29 |
-| ra2_allies_truck | wheeled | 3.8 | 1.88 | **Walk/Fire** | 0 | 8 | 9 | 17 | 1440 | 816 | 23 |
-| ra2_allies_carrier | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 1 | 1 | 212 | 172 | 14 |
-| ra2_allies_destroyer | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 294 | 212 | 18 |
+| ra2_allies_artillery | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 40 | 766 | 432 | 60 |
 | ra2_allies_black_eagle | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 340 | 220 | 20 |
+| ra2_allies_bunker | building | 0.0 | — | Fire | 0 | 0 | 1 | 1 | 120 | 60 | 8 |
+| ra2_allies_carrier | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 1 | 1 | 212 | 172 | 14 |
+| ra2_allies_chrono_miner | wheeled | 3.8 | 1.88 | Idle/Walk/Fire | 0 | 8 | 10 | 19 | 288 | 156 | 27 |
+| ra2_allies_destroyer | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 294 | 212 | 18 |
+| ra2_allies_dog | dog | 3.6 | 1.50 | Idle/Walk/Fire | 0 | 0 | 5 | 5 | 1494 | 1432 | 80 |
+| ra2_allies_engineer | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 5 | 1254 | 1236 | 69 |
+| ra2_allies_gi | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1414 | 1416 | 78 |
+| ra2_allies_grand_cannon | building | 0.0 | — | Idle/Fire | 0 | 0 | 2 | 2 | 168 | 112 | 12 |
+| ra2_allies_grizzly | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 22 | 40 | 888 | 488 | 66 |
 | ra2_allies_harrier | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 342 | 220 | 20 |
+| ra2_allies_ifv | wheeled | 3.8 | 1.88 | Idle/Walk/Fire | 1 | 8 | 10 | 19 | 318 | 176 | 28 |
+| ra2_allies_mcv | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 40 | 696 | 368 | 56 |
+| ra2_allies_mirage | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 39 | 786 | 424 | 60 |
 | ra2_allies_nighthawk | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 2 | 2 | 346 | 232 | 22 |
-| ra2_allies_dog | dog | 3.6 | 1.50 | Idle/Walk/Fire | 0 | 0 | 5 | 5 | 2124 | 1900 | 80 |
-| ra2_allies_gi | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1802 | 1736 | 78 |
-| ra2_allies_engineer | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 5 | 1642 | 1556 | 69 |
-| ra2_allies_paratrooper | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1946 | 1856 | 85 |
-| ra2_allies_seal / _sniper / _tanya | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1802–1900 | ≈1740 | 78–82 |
+| ra2_allies_paratrooper | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1558 | 1536 | 85 |
+| ra2_allies_patriot | building | 0.0 | — | Idle/Fire | 1 | 0 | 2 | 2 | 168 | 96 | 11 |
+| ra2_allies_pillbox | building | 0.0 | — | Fire | 0 | 0 | 1 | 1 | 144 | 80 | 9 |
+| ra2_allies_prism_tank | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 20 | 39 | 690 | 368 | 54 |
+| ra2_allies_prism_tower | building | 0.0 | — | Idle/Fire | 0 | 0 | 1 | 2 | 102 | 56 | 8 |
+| ra2_allies_repair_vehicle | wheeled | 3.8 | 1.88 | Idle/Walk/Fire | 0 | 8 | 10 | 19 | 336 | 184 | 29 |
+| ra2_allies_seal | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1414 | 1416 | 78 |
+| ra2_allies_sniper | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1438 | 1432 | 79 |
+| ra2_allies_tank_destroyer | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 38 | 736 | 416 | 56 |
+| ra2_allies_tanya | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1512 | 1424 | 82 |
+| ra2_allies_truck | wheeled | 3.8 | 1.88 | **Walk/Fire** | 0 | 8 | 9 | 17 | 264 | 144 | 23 |
 
-### 7.2 苏军系 24 个 + 建筑 13 个（含 2 个误判单位）
+### 7.2 苏军系 32 个（可动 26 + 建筑 6）
 
 | unit | type | spd | cyc | clips | T | W | nd | pr | v | t | kB |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| ra2_soviet_rhino | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 39 | 3294 | 1864 | 60 |
-| ra2_soviet_apocalypse | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 22 | 40 | 3376 | 1948 | 60 |
-| ra2_soviet_tesla_tank | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 20 | 39 | 3374 | 1964 | 63 |
-| ra2_soviet_v3_launcher | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 39 | 3265 | 1860 | 58 |
-| ra2_soviet_flak_track | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 20 | 39 | 3228 | 1832 | 56 |
-| ra2_soviet_artillery | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 39 | 3228 | 1848 | 57 |
-| ra2_soviet_mcv | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 39 | 3180 | 1796 | 54 |
-| ra2_soviet_war_miner | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 38 | 3258 | 1852 | 56 |
-| ra2_soviet_demolition_truck | wheeled | 3.8 | 1.88 | **Walk/Fire** | 0 | 8 | 9 | 17 | 1596 | 912 | 30 |
-| ra2_soviet_kirov | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 418 | 336 | 24 |
-| ra2_soviet_mig | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 463 | 292 | 26 |
-| ra2_soviet_typhoon_sub | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 253 | 192 | 16 |
+| ra2_soviet_apocalypse | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 22 | 40 | 746 | 420 | 60 |
+| ra2_soviet_artillery | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 39 | 720 | 408 | 57 |
+| ra2_soviet_boris | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1180 | 1184 | 66 |
+| ra2_soviet_bunker | building | 0.0 | — | Fire | 0 | 0 | 1 | 1 | 96 | 48 | 7 |
+| ra2_soviet_conscript | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1266 | 1276 | 71 |
+| ra2_soviet_demolition_truck | wheeled | 3.8 | 1.88 | **Walk/Fire** | 0 | 8 | 9 | 17 | 420 | 240 | 30 |
+| ra2_soviet_desolator | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1414 | 1416 | 78 |
+| ra2_soviet_dog | dog | 3.6 | 1.50 | Idle/Walk/Fire | 0 | 0 | 5 | 5 | 1494 | 1432 | 80 |
 | ra2_soviet_dreadnought | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 308 | 232 | 19 |
-| ra2_soviet_sea_scorpion | sea | 2.6 | — | Idle/Walk/Fire | 1 | 0 | 2 | 3 | 224 | 160 | 16 |
-| ra2_soviet_dog | dog | 3.6 | 1.50 | Idle/Walk/Fire | 0 | 0 | 5 | 5 | 2124 | 1900 | 80 |
-| ra2_soviet_conscript / desolator / flak_trooper / tesla_trooper / ivan / boris / yuri / engineer / paratrooper | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1524–1946 | 1404–1856 | 64–85 |
-| ra2_soviet_tesla_coil | building | 0.0 | — | Idle/Fire | 0 | 0 | 1 | 2 | 379 | 292 | 22 |
-| ra2_allies_prism_tower | building | 0.0 | — | Idle/Fire | 0 | 0 | 1 | 2 | 102 | 56 | 8 |
-| ra2_allies_grand_cannon | building | 0.0 | — | Idle/Fire | 0 | 0 | 2 | 2 | 168 | 112 | 12 |
-| ra2_allies_patriot | building | 0.0 | — | Idle/Fire | 1 | 0 | 2 | 2 | 168 | 96 | 11 |
-| ra2_soviet_sentry_gun | building | 0.0 | — | Idle/Fire | 1 | 0 | 2 | 3 | 108 | 60 | 9 |
+| ra2_soviet_engineer | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 5 | 1242 | 1264 | 69 |
 | ra2_soviet_flak_cannon | building | 0.0 | — | Idle/Fire | 1 | 0 | 2 | 3 | 168 | 96 | 12 |
-| ra2_allies_pillbox / _bunker / ra2_soviet_bunker / _wall / _mine | building | 0.0 | — | **Fire** | 0 | 0 | 1 | 1 | 96–234 | 48–180 | 7–14 |
-| ra2_soviet_squid ⚠️ | building（应为 sea） | 0.0 | — | Idle/Walk/Fire | 0 | 0 | 7 | 8 | 807 | 592 | 36 |
-| ra2_soviet_terror_drone ⚠️ | building（应为 air） | 0.0 | — | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 452 | 296 | 25 |
+| ra2_soviet_flak_track | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 20 | 39 | 720 | 392 | 56 |
+| ra2_soviet_flak_trooper | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1290 | 1292 | 72 |
+| ra2_soviet_ivan | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1136 | 1084 | 64 |
+| ra2_soviet_kirov | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 418 | 336 | 24 |
+| ra2_soviet_mcv | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 39 | 672 | 356 | 54 |
+| ra2_soviet_mig | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 463 | 292 | 26 |
+| ra2_soviet_mine | building | 0.0 | — | Fire | 0 | 0 | 1 | 1 | 234 | 180 | 14 |
+| ra2_soviet_paratrooper | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1558 | 1536 | 85 |
+| ra2_soviet_rhino | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 21 | 39 | 786 | 424 | 60 |
+| ra2_soviet_sea_scorpion | sea | 2.6 | — | Idle/Walk/Fire | 1 | 0 | 2 | 3 | 224 | 160 | 16 |
+| ra2_soviet_sentry_gun | building | 0.0 | — | Idle/Fire | 1 | 0 | 2 | 3 | 108 | 60 | 9 |
+| ra2_soviet_squid | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 7 | 8 | 567 | 472 | 36 |
+| ra2_soviet_terror_drone | air | 9.0 | — | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 356 | 248 | 25 |
+| ra2_soviet_tesla_coil | building | 0.0 | — | Idle/Fire | 0 | 0 | 1 | 2 | 379 | 292 | 22 |
+| ra2_soviet_tesla_tank | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 1 | 18 | 20 | 39 | 866 | 524 | 63 |
+| ra2_soviet_tesla_trooper | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1414 | 1372 | 78 |
+| ra2_soviet_typhoon_sub | sea | 2.6 | — | Idle/Walk/Fire | 0 | 0 | 1 | 2 | 253 | 192 | 16 |
+| ra2_soviet_v3_launcher | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 39 | 757 | 420 | 58 |
+| ra2_soviet_wall | building | 0.0 | — | Fire | 0 | 0 | 1 | 1 | 120 | 60 | 8 |
+| ra2_soviet_war_miner | tracked | 3.2 | 1.26 | Idle/Walk/Fire | 0 | 18 | 20 | 38 | 750 | 412 | 56 |
+| ra2_soviet_yuri | infantry | 1.4 | 1.10 | Idle/Walk/Fire | 0 | 0 | 5 | 6 | 1368 | 1292 | 75 |
 
-> 全表共 59 个 RA2 单位。按 clip 组合统计：`Idle/Walk/Fire` 46 个、`Idle/Fire` 7 个、`Fire` 5 个（纯静态建筑/墙/地雷）、`Walk/Fire` 2 个（`allies_truck`、`soviet_demolition_truck` 没有 Idle）。
+> 全表共 59 个 RA2 单位。按 clip 组合统计：`Idle/Walk/Fire` 46 个、`Idle/Fire` 6 个（建筑）、`Fire` 5 个（纯静态建筑/墙/地雷）、`Walk/Fire` 2 个（`allies_truck`、`soviet_demolition_truck` 没有 Idle）。`squid` 已是 `sea`、`terror_drone` 已是 `air`（旧表的 `building` 行已更正，见 §6）。
 
-### 7.3 legacy 6 个（`units.py`，`--legacy` 才导出）
+### 7.3 legacy 6 个（`units.py`，`--legacy` 才导出，产物在 `generated/legacy/glb/`）
 
 | unit | nd | pr | v | t | kB | clips | 说明 |
 |---|---|---|---|---|---|---|---|
-| grizzly_tank | 22 | 112 | 6174 | 3668 | 246 | Idle/Move | M1 式写实坦克，7 对负重轮（每轮 4 零件、不共享） |
-| attack_dog | 10 | 25 | 2648 | 1372 | 94 | Idle/Run | 德牧：放样躯干 + 鞍背 + 双骨后腿 |
-| gi_soldier | 11 | 37 | 3240 | 1656 | 115 | Idle/Walk | 7.5 头身 + IK 双手握枪 |
-| intruder | 4 | 20 | 1920 | 948 | 67 | Idle/Bomb | A-6：hexa 后掠翼 + 投弹动画 |
-| howitzer | 8 | 37 | 2074 | 1192 | 82 | Idle/Fire | M198：大架 + 炮盾 + 弹丸/闪光特技 |
-| carrier | 11 | 40 | 3774 | 1848 | 130 | Idle/Launch/Land | 尼米兹式：斜角甲板 + 舰载机起降 |
+| attack_dog | 10 | 11 | 1486 | 1104 | 86 | Idle/Run | 德牧：放样躯干 + 鞍背 + 双骨后腿 |
+| carrier | 11 | 5 | 2688 | 1848 | 137 | Idle/Launch/Land | 尼米兹式：斜角甲板 + 舰载机起降 |
+| gi_soldier | 11 | 9 | 2141 | 1540 | 114 | Idle/Walk | 7.5 头身 + IK 双手握枪 |
+| grizzly_tank | 22 | 43 | 2924 | 1988 | 170 | Idle/Move | M1 式写实坦克，7 对负重轮（每轮 4 零件、不共享） |
+| howitzer | 8 | 7 | 1687 | 1192 | 90 | Idle/Fire | M198：大架 + 炮盾 + 弹丸/闪光特技 |
+| intruder | 4 | 5 | 1055 | 848 | 59 | Idle/Bomb | A-6：hexa 后掠翼 + 投弹动画 |
 
-legacy 单位**不满足 RTS 三轨契约**（clip 名是 `Move/Run/Bomb/Launch/Land`，且无 `_finalize` 归一），只能与 `proc.main` 一起用（`main.py` 不加 `_finalize`），`proc.build_ra2` 完全不管它们。
+legacy 单位**不满足 RTS 三轨契约**（clip 名是 `Move/Run/Bomb/Launch/Land`，无 `finalize` 归一、无 `unit.meta`），出口是 `units._legacy_unit(name, root, anims)`，只能与 `proc.main --legacy` 一起用（`proc.build_ra2` 完全不管它们）。它们通过 `Unit.loop_anims = LEGACY_LOOP_ANIMS` 让 **GLB extras 与 `meta.json.anims` 的 `loop` 逐字段一致**（实测：attack_dog Idle/Run=true；carrier Idle=true、Launch/Land=false；gi_soldier Idle/Walk=true；grizzly_tank Idle/Move=true；howitzer Idle=true、Fire=false；intruder Idle=true、Bomb=false）；`root.extras` 为空、`meta.json` 无 `unitType/speed`，并标 `"rtsCompliant": false`。`legacy grizzly_tank` 的 `Move` 里仍有一条恒 0 的 `turret` 通道（历史遗留，无害，见 09 篇 §5）。
 
 ---
 
@@ -440,12 +496,12 @@ legacy 单位**不满足 RTS 三轨契约**（clip 名是 `Move/Run/Bomb/Launch/
 
 | 现象 | 原因 | 改法 |
 |---|---|---|
-| 车体"陷进"履带 | `frustum` 中心在原点，忘了抬半高 | `_put(..., (0, 0.72, 0))`（不是 `(0, 0.5, 0)`） |
-| 轮子只露出一半或被侧裙完全挡住 | 侧裙 z 偏移过大 / 轮 y 太低 | 侧裙 `half_z+0.18`；负重轮 y = r |
-| 炮塔飘在车体上方 | `_turret_node` 的 `pos.y` 没跟车体高 | 车体顶 = 0.72 + h/2 ≈ 0.94 → 用 0.96 |
+| 车体"陷进"履带 | `frustum` 中心在原点，忘了抬半高 | `_tracked_hull` 已用 `_HULL_CENTER_Y`；手写时 `_put(..., (0, 0.72, 0))`（不是 `(0, 0.5, 0)`） |
+| 轮子只露出一半或被侧裙完全挡住 | 侧裙 z 偏移过大 / 轮 y 太低 | 侧裙用 `hull.skirt_z`（`half_z + _SKIRT_OUTSET`）；负重轮 y = r |
+| 炮塔飘在车体上方 | `_turret_node` 的 `pos.y` 没跟车体高 | 用 `hull.deck_y + 0.0x`（车体顶 = `_HULL_CENTER_Y + h/2`），不要写死 0.96 |
 | 左右不对称 | 单侧件忘了 `mirrored_z` | 跑 `check_symmetry`，或把件加进白名单说明理由 |
 | 同一部位两种颜色出现"接缝亮线" | 两个面的顶点重合且同色 → weld + 平滑 | 留 0.002 缝或换暗一档的颜色 |
-| 飞机/舰船速度 0 | 名字不含 air/sea 关键词 | 见 §6 |
-| 步兵 Walk 像"滑步" | 直接返回 `Unit(...)` 绕过 `_finalize` | 必须 `_finalize` |
+| 飞机/舰船速度 0 | 名字不含 air/sea 关键词且没传 `unit_type=` | 见 §6 |
+| 步兵 Walk 像"滑步" | 直接返回 `Unit(...)` 绕过 `rts.finalize` | 必须 `return finalize(...)` |
 | 建筑在引擎里"抖炮塔" | Idle 写了 `turret` 通道 | 改用 `_turret_idle("base")` |
 | 轮子看起来"不转" | 辐条与轮轴同色/无辐条 | `_wheel_row` 的 `spoke=True`（默认）；或加大 `r*1.7` 的辐条 |

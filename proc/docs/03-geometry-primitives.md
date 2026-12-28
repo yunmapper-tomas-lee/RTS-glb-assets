@@ -1,6 +1,6 @@
 # 03 · 几何原语（`geom.py` 完全参考）
 
-`geom.py` 只有 163 行，但它是整个项目的"建模语言"。它不提供 CSG、不提供曲线曲面，只提供 **顶点表 + 多边形面表** 的凸多面体，以及三个组合算子（变换/镜像/合并）。
+`geom.py` 有 256 行，但它是整个项目的"建模语言"：8 个原语 + 3 个组合算子 + 4 个共享面内核函数（`newell_normal` / `centroid` / `iter_world_faces` / `iter_faces`）。它不提供 CSG、不提供曲线曲面，只提供 **顶点表 + 多边形面表** 的凸多面体。
 
 数据模型只有两个字段：
 
@@ -38,7 +38,7 @@ box((sx, sy, sz))   # 参数是全長，不是半长
 | 6 | `( hx, hy, hz)` | 顶 +x +z |
 | 7 | `(-hx, hy, hz)` | 顶 -x +z |
 
-面表（`glb.py`/`render.py` 都会做朝外校准，所以这张表的价值在于**顶点索引语义**，`hexa()` 依赖它）：
+面表（导出与渲染都走 `geom.iter_faces` / `geom.iter_world_faces` 做朝外校准，所以这张表的价值在于**顶点索引语义**，`hexa()` 依赖它）：
 
 ```python
 [4,5,6,7]  # +z 前
@@ -86,7 +86,7 @@ frustum((2.95, 1.5), (2.65, 1.22), 0.44)   # 底 2.95×1.5，顶 2.65×1.22，�
 
 `bottom=(bx,bz)`、`top=(tx,tz)` 都是**全长**，沿 y 从 `-h/2` 收到 `+h/2`。顶点：底环 0–3（`(-bx,-hy,-bz)`, `(bx,-hy,-bz)`, `(bx,-hy,bz)`, `(-bx,-hy,bz)`），顶环 4–7（`(-tx,hy,-tz)`, `(tx,hy,-tz)`, `(tx,hy,tz)`, `(-tx,hy,tz)`），6 个四边形面。
 
-**偏移惯例**：`_turret_node()` 里写成 `_put(t, frustum(...), color, (0, h/2, 0))` —— 因为 `frustum` 以原点为中心，而塔身想"坐在车体上"，就要上移半高。车体同理：`_tracked_hull` 用 `(0, 0.72, 0)` 放 h=0.44 的车体（底部 0.5，落在履带上方）。
+**偏移惯例**：`_turret_node()` 里写成 `_put(t, frustum(...), color, (0, h/2, 0))` —— 因为 `frustum` 以原点为中心，而塔身想"坐在车体上"，就要上移半高。车体同理：`_tracked_hull` 用 `_HULL_CENTER_Y = 0.72` 放 h=0.44 的车体（底部 0.5，落在履带上方）；调用方不再自己记 0.72，而是用返回的 `Hull.deck_y`（= `_HULL_CENTER_Y + h/2`）当基准面。
 
 ### 1.4 `wedge(size, axis="x")` — 楔形（首上斜甲/尾斜甲）
 
@@ -154,7 +154,7 @@ _put(root, geom.loft([(x, cy, cz, ry + 0.008, rz + 0.008) for (x, cy, cz, ry, rz
                      12, arc=(-72, 72)), saddle)
 ```
 
-判定用"环边的角度中点是否落在 arc 内"，所以是**按圈带裁切**，端部是锯齿形的开口壳。这类 mesh 有一个副作用：**它是开壳**，`_build_geom` 的"面心 vs 顶点均值中心"朝外判定可能误判（见 §3.2）。
+判定用"环边的角度中点是否落在 arc 内"，所以是**按圈带裁切**，端部是锯齿形的开口壳。这类 mesh 有一个副作用：**它是开壳**，`geom.iter_world_faces` 的"面心 vs 顶点均值中心"朝外判定可能误判（见 §3.3）。
 
 ### 1.7 `prism(points, thickness)` — 平面轮廓拉伸（任意形状的薄片）
 
@@ -238,9 +238,11 @@ body = geom.merge([fus, w, geom.mirrored_z(w), s, geom.mirrored_z(s), 垂尾])
 
 ---
 
-## 3. 法线、环绕序与三角化（导出/渲染共用的数学）
+## 3. 法线、环绕序与三角化（导出/渲染共用的共享面内核）
 
-### 3.1 Newell 法线（任意多边形）
+`geom.py` 末尾的四个函数是 **GLB 导出与 sprite 渲染唯一的法线/朝外/三角化入口**（`glb._face_normal` 与 `render._mesh_faces` 里原先各写一份的 Newell/朝外/归一化实现已删除——两份实现曾演化出行为差异：render 有 `|n|=0` 保护、glb 没有）。
+
+### 3.1 `newell_normal(w)` — Newell 法线（任意多边形）
 
 ```python
 nx += (p[1]-q[1]) * (p[2]+q[2])
@@ -248,9 +250,18 @@ ny += (p[2]-q[2]) * (p[0]+q[0])
 nz += (p[0]-q[0]) * (p[1]+q[1])
 ```
 
-对**平面多边形**等价于叉积，对**非平面多边形**给出最陡平面法线，且自动按环绕序定向（左手法则符号）。`glb._face_normal` 与 `render._mesh_faces` 各有一份实现（逻辑一致）。
+对**平面多边形**等价于叉积，对**非平面多边形**给出最陡平面法线，且自动按环绕序定向（左手法则符号）。返回**未归一化**的 `(nx, ny, nz)`，模长 = 2×面积。
 
-### 3.2 朝外校准（所以环绕序写反不会立刻出事）
+### 3.2 `centroid(pts)` / `iter_world_faces(verts, faces, center=None)` / `iter_faces(mesh, xf=None)`
+
+```python
+centroid(pts)                    # 顶点均值；开壳/偏心多体会失准（已知局限）
+iter_world_faces(verts, faces, center=None)
+    # yield (world_verts, unit_normal, face_center, area)；法线已按"相对 center 朝外"校准
+iter_faces(mesh, xf=None)        # 导出端入口：有 xf 时先 mat_apply 变换，中心 = 变换后的 mesh 顶点均值
+```
+
+朝外校准的判据（唯一一份）：
 
 ```python
 center = 该 mesh 所有顶点的均值            # 注意：是顶点均值，不是包围盒中心
@@ -258,7 +269,11 @@ outward = face_center - center
 if dot(face_normal, outward) < 0: 翻转法线
 ```
 
-两处后端都这么做。**收益**：手拼时把 `[4,5,6,7]` 写成 `[7,6,5,4]` 不会导致面"消失"。
+- **render 端**（`render._mesh_faces`）：`center` 缺省 = 该 mesh 世界坐标顶点均值（`geom.centroid(verts)`）。
+- **导出端**（`glb._build_geom`）：走 `iter_faces(mesh, xf)`，中心 = `mat_apply(xf, centroid(mesh.verts))`——与重构前 glb 的行为逐位一致（05 篇 §2）。
+- `len(w) < 3` 的退化面直接跳过；法线模长为 0 时 unit normal 回退 `(0,0,0)`，`area = 0`。
+
+**收益**：手拼时把 `[4,5,6,7]` 写成 `[7,6,5,4]` 不会导致面"消失"。
 **代价/陷阱**：
 
 | 情形 | 后果 |
@@ -266,9 +281,9 @@ if dot(face_normal, outward) < 0: 翻转法线
 | 开壳 mesh（`loft(arc=...)` 的鞍状贴层） | 均值中心落在壳外/壳内不确定，可能整片翻向内侧 → sprite 里那片直接不可见 |
 | 顶点严重不对称（一个尖楔 + 一个大底盘） | 某些面被误判 |
 | 双面薄片（`prism` 厚度极小，如 0.015） | 两面都过判定，正常 |
-| `merge` 后的多体 | 用合并后的均值中心，距离远的子体可能误判 → **合并前确保各子体围绕同一中心分布** |
+| `merge` 后的多体 | 用合并后的均值中心，距离远的子体可能误判 → **合并前确保各子体围绕同一中心分布**（`tests/test_geom.py:test_primitives_normals_outward` 对 `merged` 跳过检查正是这个原因） |
 
-排查手法：同一 mesh 在 sprite 里缺面 → 先把该 mesh 单独 `_put` 到一个测试单位上看，或用 `render` 截图（`generated/verify/` 里的历史截图就是这种用途）。
+排查手法：同一 mesh 在 sprite 里缺面 → 先把该 mesh 单独 `_put` 到一个测试单位上看，或用 `python -m proc.main <unit> --dirs 8 --anim` 出图对照（`generated/` 下当前只保留产物，历史 `verify/` 截图已移出仓库）。
 
 ### 3.3 fan 三角化
 
@@ -300,15 +315,25 @@ for i in range(1, len(w)-1):
 
 ## 5. 顶点预算（实测）
 
-GLB 用 **uint16 索引**，单个"节点+材质"几何簇 weld 后必须 `< 65535` 顶点（`_build_geom` 有 assert）。实测全量最大值只有 **6174**（legacy `grizzly_tank`，7 对负重轮 × 每轮 4 个零件），离上限极远。经验预算：
+GLB 用 **uint16 索引**，单个 primitive 的 `_build_geom` 输出顶点数必须 `< UINT16_MAX`（65535）；检查已改为 `_require` + `GLBError`（不再是 `assert`，`python -O` 下仍拦得住）。实测离上限极远：
 
-| 部件 | 典型顶点 |
-|---|---|
-| `box` | 8 顶点 / 12 三角 |
-| `cylinder(r,h,10)` | 20 顶点 / 20 三角（10 侧四边形 + 2 个 10 边形） |
-| `uv_sphere(1,12,8)` | 86 顶点 / 168 三角 |
-| `loft(n=7 截面, seg=12)` | 84 顶点 / 60 四边形 + 2 个 12 边形 |
-| 一个完整 RA2 坦克 | 3000–4000 顶点、约 1900 三角 |
+| 口径 | 最大值 | 单位 |
+|---|---|---|
+| 单个 primitive 的顶点数 | **1284** | RA2 `ra2_allies_dog`（legacy 最大 1852：`carrier`） |
+| 单文件去重顶点数 | **1558** | RA2 `ra2_allies_paratrooper`（legacy 最大 2924：`grizzly_tank`） |
+| 单文件顶点数（按 primitive 累加） | **3396** | `ra2_allies_grizzly` |
+
+> 口径说明：`_build_geom` 的门禁看的是**单个 primitive** 的 weld + auto-smooth 后顶点数；全表（07 篇 §7）里的 `v` 是"同一份几何只算一次"的去重值（primitive 共享会复用 accessor），而 `ra2_allies_grizzly` 若按每个 primitive 累加是 3396。**旧的 6174 是重构前的数值，已作废**。
+
+经验预算（`_build_geom` 实际输出，含 weld/auto-smooth 拆点）：
+
+| 部件 | 输入 mesh 顶点 | GLB 输出顶点 / 三角 |
+|---|---|---|
+| `box` | 8 | 24 / 12（每个角按 3 个面拆成 3 份） |
+| `cylinder(r,h,10)` | 20 | 60 / 36（10 侧四边形 + 2 个 10 边形盖） |
+| `uv_sphere(1,12,8)` | 86 | 159 / 168 |
+| `loft(n=7 截面, seg=12)` | 84 | 177 / 164 |
+| 一个完整 RA2 坦克 | — | 约 3000–3400 顶点、约 1900 三角（`ra2_allies_grizzly`：3396 / 1928） |
 
 如果想压缩体积：降 `segments`/`rings`（视觉影响最大的是 6→8 的圆柱，越圆越贵）、合并同材质小件、利用导出器的 primitive 共享（同形轮子）。
 
@@ -335,5 +360,5 @@ GLB 用 **uint16 索引**，单个"节点+材质"几何簇 weld 后必须 `< 655
 2. 面表用凸多边形；环绕序尽量朝外（即使有校准，也方便阅读）。
 3. 若需要新型变换，优先用 `transformed()` 组合，不要加参数。
 4. 在 `units.py`/`ra2_units.py` 里至少用一次，产出可验证的资产。
-5. 回归：`python -m proc.build_ra2 <改动的单位>`（会跑 `verify_glb`），再 `python -m proc.check_symmetry <单位>`。
+5. 回归：`python -m proc.build_ra2 <改动的单位>`（会跑 `check_rts` + `verify_glb`），再 `python -m proc.check_symmetry <单位>`；最后跑 `python -m unittest discover -s tests -t .`（几何变化会触发 golden 哈希差异，见 09 篇 §9）。
 6. 更新本篇的 §1 与 §4（原语清单与选型表），并在 `__init__.py` 的"几何"段落追加一行说明。

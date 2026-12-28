@@ -83,24 +83,24 @@ legacy 单位走同一条代码路径，只是 `main.py` 把输出根目录换�
 
 ## 4. 关键设计决策（为什么是这样）
 
-| # | 决策 | 理由 / 代价 |
-|---|---|---|
-| D1 | 几何全部是**凸多面体面表**（`verts + faces`），不做 CSG、不做平滑曲面 | 手写成本最低；导出/渲染共用一套"逐面 fan 三角化 + Newell 法线 + 朝外校准"（`geom.iter_faces`）。代价：曲面只能靠 `loft`/`uv_sphere` 近似，圆形边数需手工权衡（球 10~14 段）。 |
-| D1b | 建模是**看图手拼**，不是参数化生成/照片重建 | 每个单位都是几十行 `_put(节点, 原语, 颜色, 位置, 旋转, 缩放)`，比例来自照片目测（1 格≈米）。代价：不可自动化扩产，风格靠约定（配色常量 + 原语粒度）维持一致。 |
-| D2 | 动画是**节点 TRS 覆盖**，不是骨骼蒙皮 | glTF 侧零 skin/joint 数据，引擎侧播放器极简；与"刚体块拼装"的造型一致。代价：软组织形变（布料、橡胶）做不了。 |
-| D3 | 动画关键帧只支持 6 种标量属性：`tx/ty/tz/rx/ry/rz` + `s/sx/sy/sz` | `_lerp_keys` 只做标量线性插值。代价：没有缓动曲线、没有路径约束；曲线只能靠多打关键帧近似。 |
-| D4 | 导出用**顶点色 COLOR_0**，无贴图 | 一个材质 0 字节纹理；"涂装"= 改一个 RGB 常量。代价：无细节花纹；细节靠几何（缝隙、护栏、辐条）。 |
-| D5 | 三平面 UV（`UV_SCALE=0.5`）而非手工展开 | 顶点色不需要 UV，但引擎的贴图/后处理管线要求 `TEXCOORD_0` 存在；三平面投影给出**连续且无 seam** 的兜底 UV。代价：斜面上有拉伸，不适合做精细贴图。 |
-| D6 | weld + auto-smooth(30°) | weld 去掉重复顶点省显存；按 30° 阈值聚簇法线让 box 的棱锐利、loft 的曲面平滑，**同一套参数适配所有形体**。 |
-| D7 | 静态烘焙（`_bake_parts`）+ primitive 摘要共享 | 18 个轮子只存 1 份 accessor；节点层级保留（挂点用），但 mesh 只在有几何的节点上。缓存键是全部属性字节的 **blake2b-128 摘要**（旧实现把几十 KB 字节串当 dict key，内存与哈希代价都高）。 |
-| D8 | sprite 用**软光栅 painter**（PIL `ImageDraw.polygon`）而非 OpenGL | 零 GPU 依赖、可在无头 CI 上跑、像素结果确定（便于 diff 回归）。代价：painter 有穿插错误（见 06 篇）。 |
-| D9 | 视窗**锁定**（`_lock_of`）跨帧/跨方向复用 | 同一单位的 32 向 sprite 必须同比例同锚点，否则引擎里换向会"跳"。`render_dirs` 先对**所有方向的并集**求一次 lock，动画序列帧同理。 |
-| D10 | 方向数只取 2 的幂：4/8/16/32/64，偶数下标降采样 | 一套文件支持 4/8/16/32/64 五档密度，混用不错位；改 `--dirs` 只需重跑，不需改引擎。`render.validate_dirs` 拒收非 2 的幂。 |
-| D11 | RA2 单位靠 `globals()` 前缀扫描注册（`_lazy_all`） | 加单位 = 加一个 `build_xxx` 函数，零注册样板。代价：函数名必须唯一且以 `build_` 开头；`--legacy` 的 6 个单位是另一张表 `units.BUILDERS`。 |
-| D12 | 元数据（`unitType/speed/cycleDistance`）**从节点名推断**，失败可显式覆盖 | 建模函数不必重复声明。旧的"两个已知误判"已修复（`ra2_soviet_squid` 传 `unit_type="sea"`、`ra2_soviet_terror_drone` 传 `unit_type="air"`）；新增特例也**不要再往关键词表塞字符串**，直接传 `unit_type=`。 |
-| D13 | RTS 契约**单一出口** `rts.finalize()` | 三轨/Walk 归一/Fire 自动生成/meta/通道校验只写一遍，59 个单位不会各自漂移；`build_ra2.check_rts` 与 `tests/test_assets.py` 都依赖这个不变式。代价：所有 builder 必须过这个函数，特例只能走参数。 |
-| D14 | 门禁用 `GLBError`/`ContractError` + `_require`，**不用 assert** | `python -O` 会剥离 assert，历史上一度让门禁变成空函数（P0-1）。`tests/test_glb.py` 有一条用 `python -O` 子进程验证"仍然 raise"的回归测试。代价：错误路径要手写消息，不能图省事用 assert。 |
-| D15 | legacy **物理隔离**到 `generated/legacy/` + `meta.json` 标 `rtsCompliant:false` | 写实单位保留 `Move/Run/Bomb/Launch/Land` 等动作名，不套三轨契约；混在同一目录会让引擎/sprite 消费方误读。代价：两套输出根目录、两套 `loop` 集合（`LOOP_ANIM_NAMES` vs `LEGACY_LOOP_ANIMS`，都挂在 `Unit.loop_anims` 上，所以两条产物仍一致）。 |
+  #   决策   理由 / 代价  
+ --- --- --- 
+  D1   几何全部是**凸多面体面表**（`verts + faces`），不做 CSG、不做平滑曲面   手写成本最低；导出/渲染共用一套"逐面 fan 三角化 + Newell 法线 + 朝外校准"（`geom.iter_faces`）。代价：曲面只能靠 `loft`/`uv_sphere` 近似，圆形边数需手工权衡（球 10~14 段）。  
+  D1b   建模是**看图手拼**，不是参数化生成/照片重建   每个单位都是几十行 `_put(节点, 原语, 颜色, 位置, 旋转, 缩放)`，比例来自照片目测（1 格≈米）。代价：不可自动化扩产，风格靠约定（配色常量 + 原语粒度）维持一致。  
+  D2   动画是**节点 TRS 覆盖**，不是骨骼蒙皮   glTF 侧零 skin/joint 数据，引擎侧播放器极简；与"刚体块拼装"的造型一致。代价：软组织形变（布料、橡胶）做不了。  
+  D3   动画关键帧只支持 6 种标量属性：`tx/ty/tz/rx/ry/rz` + `s/sx/sy/sz`   `_lerp_keys` 只做标量线性插值。代价：没有缓动曲线、没有路径约束；曲线只能靠多打关键帧近似。  
+  D4   导出用**顶点色 COLOR_0**，无贴图   一个材质 0 字节纹理；"涂装"= 改一个 RGB 常量。代价：无细节花纹；细节靠几何（缝隙、护栏、辐条）。  
+  D5   三平面 UV（`UV_SCALE=0.5`）而非手工展开   顶点色不需要 UV，但引擎的贴图/后处理管线要求 `TEXCOORD_0` 存在；三平面投影给出**连续且无 seam** 的兜底 UV。代价：斜面上有拉伸，不适合做精细贴图。  
+  D6   weld + auto-smooth(30°)   weld 去掉重复顶点省显存；按 30° 阈值聚簇法线让 box 的棱锐利、loft 的曲面平滑，**同一套参数适配所有形体**。  
+  D7   静态烘焙（`_bake_parts`）+ primitive 摘要共享   18 个轮子只存 1 份 accessor；节点层级保留（挂点用），但 mesh 只在有几何的节点上。缓存键是全部属性字节的 **blake2b-128 摘要**（旧实现把几十 KB 字节串当 dict key，内存与哈希代价都高）。  
+  D8   sprite 用**软光栅 painter**（PIL `ImageDraw.polygon`）而非 OpenGL   零 GPU 依赖、可在无头 CI 上跑、像素结果确定（便于 diff 回归）。代价：painter 有穿插错误（见 06 篇）。  
+  D9   视窗**锁定**（`_lock_of`）跨帧/跨方向复用   同一单位的 32 向 sprite 必须同比例同锚点，否则引擎里换向会"跳"。`render_dirs` 先对**所有方向的并集**求一次 lock，动画序列帧同理。  
+  D10   方向数只取 2 的幂：4/8/16/32/64，偶数下标降采样   一套文件支持 4/8/16/32/64 五档密度，混用不错位；改 `--dirs` 只需重跑，不需改引擎。`render.validate_dirs` 拒收非 2 的幂。  
+  D11   RA2 单位靠 `globals()` 前缀扫描注册（`_lazy_all`）   加单位 = 加一个 `build_xxx` 函数，零注册样板。代价：函数名必须唯一且以 `build_` 开头；`--legacy` 的 6 个单位是另一张表 `units.BUILDERS`。  
+  D12   元数据（`unitType/speed/cycleDistance`）**从节点名推断**，失败可显式覆盖   建模函数不必重复声明。旧的"两个已知误判"已修复（`ra2_soviet_squid` 传 `unit_type="sea"`、`ra2_soviet_terror_drone` 传 `unit_type="air"`）；新增特例也**不要再往关键词表塞字符串**，直接传 `unit_type=`。  
+  D13   RTS 契约**单一出口** `rts.finalize()`   三轨/Walk 归一/Fire 自动生成/meta/通道校验只写一遍，59 个单位不会各自漂移；`build_ra2.check_rts` 与 `tests/test_assets.py` 都依赖这个不变式。代价：所有 builder 必须过这个函数，特例只能走参数。  
+  D14   门禁用 `GLBError`/`ContractError` + `_require`，**不用 assert**   `python -O` 会剥离 assert，历史上一度让门禁变成空函数（P0-1）。`tests/test_glb.py` 有一条用 `python -O` 子进程验证"仍然 raise"的回归测试。代价：错误路径要手写消息，不能图省事用 assert。  
+  D15   legacy **物理隔离**到 `generated/legacy/` + `meta.json` 标 `rtsCompliant:false`   写实单位保留 `Move/Run/Bomb/Launch/Land` 等动作名，不套三轨契约；混在同一目录会让引擎/sprite 消费方误读。代价：两套输出根目录、两套 `loop` 集合（`LOOP_ANIM_NAMES` vs `LEGACY_LOOP_ANIMS`，都挂在 `Unit.loop_anims` 上，所以两条产物仍一致）。  
 
 ## 5. 两条产物的"同一性"契约
 
@@ -122,7 +122,7 @@ if name == "Walk" and cycle:
 
 因此**新增第四轨（如 `Die`）只需改 `rts.finalize` 与 `model.LOOP_ANIM_NAMES`**，不再有"两处副本必须同步"的坑（旧实现是 `glb.build_glb` 与 `main._meta_of` 各写一遍 `loop` 逻辑）。
 
-loop 集合挂在 `Unit` 上：`model.Unit.__init__(..., loop_anims=None)` 默认 `LOOP_ANIM_NAMES`，legacy 单位经 `units._legacy_unit(...)` 传 `LEGACY_LOOP_ANIMS`。`glb.build_glb` 显式传 `loop_names=unit.loop_anims`，`main._meta_of` 不传（走 `anim_extras` 默认读 `unit.loop_anims`），所以 GLB extras 与 `meta.json.anims` 对 RA2 与 legacy 都逐字段一致（`tests/test_pipeline.py` 有两条断言）。
+loop 集合挂在 `Unit` 上：`model.Unit.__init__(..., loop_anims=None)` 默认 `LOOP_ANIM_NAMES`，legacy 单位经 `units._legacy_unit(...)` 传 `LEGACY_LOOP_ANIMS`。`glb.build_glb` 与 `main._meta_of` 都**不传** `loop_names`（走 `anim_extras` 默认读 `unit.loop_anims`），所以 GLB extras 与 `meta.json.anims` 对 RA2 与 legacy 都逐字段一致（`tests/test_pipeline.py` 有两条断言）。
 
 仍存在的唯一边界差异：legacy 的 `unit.meta` 是空 dict（`units._legacy_unit` 只传 `loop_anims`），所以 legacy GLB 的 `root.extras == {}`、`meta.json` 里也没有 `unitType/speed/walkCycleDistance`，只有 `name/rtsCompliant/sprite/anims`；`cycleDistance` 自然也不会出现在 legacy 的 clip extras 里。
 
@@ -130,19 +130,19 @@ loop 集合挂在 `Unit` 上：`model.Unit.__init__(..., loop_anims=None)` 默�
 
 （行数为当前快照的总行数，含空行；读代码请用符号名检索，不要依赖行号。）
 
-| 文件 | 行数 | 改动频率 | 改这里通常意味着 |
-|---|---|---|---|
-| `rts.py` | 126 | 低 | **改契约**（三轨集合/归一时长/速率表/推断顺序）→ 影响全部 59 单位的 GLB 与 sprite，改完必须跑测试 + 重算 golden |
-| `geom.py` | 256 | 低 | 新增一种原语或改共享面内核（改完必须更新 03 篇的面表与陷阱章节） |
-| `model.py` | 225 | 低 | 改坐标/旋转约定（**危险**：会让所有已导出资产与新资产不一致）；`anim_extras` 是两条产物 extras 的唯一来源 |
-| `glb.py` | 579 | 中 | 加材质、加 UV、加新动画通道、修 loader 兼容、加校验项 |
-| `render.py` | 288 | 中 | 改光照/对比度/视窗/去黑边/方向数 |
-| `ra2_units.py` | 1035 | **高** | 99% 的日常改动：加单位、调造型、修命名 |
-| `units.py` | 534 | 低 | legacy 单位 + 助手函数（`_put/_c` 被 ra2_units 复用）；`_legacy_unit` 是 legacy 出口 |
-| `main.py` | 190 | 低 | 改 CLI 与输出布局（legacy 隔离、meta schema） |
-| `build_ra2.py` | 78 | 低 | 改 RTS 门禁 `check_rts` |
-| `check_symmetry.py` | 103 | 低 | 加白名单 |
-| `tests/` | 56 case | 中 | 改契约或几何时同步更新（`golden/glb_sha256.json` 是 59 个 GLB 的 sha256 基线） |
+  文件   行数   改动频率   改这里通常意味着  
+ --- --- --- --- 
+  `rts.py`   126   低   **改契约**（三轨集合/归一时长/速率表/推断顺序）→ 影响全部 59 单位的 GLB 与 sprite，改完必须跑测试 + 重算 golden  
+  `geom.py`   256   低   新增一种原语或改共享面内核（改完必须更新 03 篇的面表与陷阱章节）  
+  `model.py`   225   低   改坐标/旋转约定（**危险**：会让所有已导出资产与新资产不一致）；`anim_extras` 是两条产物 extras 的唯一来源  
+  `glb.py`   579   中   加材质、加 UV、加新动画通道、修 loader 兼容、加校验项  
+  `render.py`   288   中   改光照/对比度/视窗/去黑边/方向数  
+  `ra2_units.py`   1035   **高**   99% 的日常改动：加单位、调造型、修命名  
+  `units.py`   534   低   legacy 单位 + 助手函数（`_put/_c` 被 ra2_units 复用）；`_legacy_unit` 是 legacy 出口  
+  `main.py`   190   低   改 CLI 与输出布局（legacy 隔离、meta schema）  
+  `build_ra2.py`   78   低   改 RTS 门禁 `check_rts`  
+  `check_symmetry.py`   103   低   加白名单  
+  `tests/`   56 case   中   改契约或几何时同步更新（`golden/glb_sha256.json` 是 59 个 GLB 的 sha256 基线）  
 
 `ra2_units.py` 的隐含结构（改动时保持）：
 

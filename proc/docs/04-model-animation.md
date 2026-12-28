@@ -2,6 +2,8 @@
 
 `model.py` 是 GLB 与 sprite **共同的语言**：同一份节点树、同一套 TRS 语义、同一套采样函数。只要这两个后端还共用它，GLB 与 sprite 就不可能"长得不一样"。
 
+`model.py` 只提供**数据与采样**（`Node`/`Unit`、矩阵/四元数、`_lerp_keys`、`sample_anim`、`anim_duration`、`anim_extras`、类型别名与 `UnitMeta`、`LOOP_ANIM_NAMES`）；**RTS 契约**（三轨补全、Walk 归一、Fire 自动生成、meta 推断/覆盖）在 `rts.py`，不在本篇的模型层里。
+
 ---
 
 ## 1. 数据结构
@@ -31,15 +33,21 @@ class Node:
 
 ```python
 class Unit:
-    __slots__ = ("name", "root", "animations", "meta")
+    __slots__ = ("name", "root", "animations", "meta", "loop_anims")
     # name       : GLB / 文件名 / 顶点色无关的唯一名（=照片名）
     # root       : Node 树根
-    # animations : {clip: {node: {prop: [(t, v)]}}}
-    # meta       : {"unitType", "speed", "walkCycleDistance"?}
+    # animations : {clip: {node: {prop: [(t, v)]}}}   （= AnimationSet）
+    # meta       : {"unitType", "speed", "walkCycleDistance"?}（= UnitMeta）
+    # loop_anims : 该单位循环播放的 clip 名集合；缺省 = LOOP_ANIM_NAMES
 
+    def __init__(self, name, root, animations=None, meta=None, loop_anims=None)
     def find(self, name) -> Node        # 遍历查找，找不到抛 KeyError("节点不存在: x")
     def nodes(self) -> list[Node]       # list(root.walk())，索引序 = glTF nodes 下标
 ```
+
+- `meta` 是 `model.UnitMeta`（`TypedDict`，`total=False`）：`unitType` / `speed` / `walkCycleDistance` / 预留 `footprint`。运行时仍是普通 dict；GLB 的 `root.extras` 与 `meta.json` 顶层字段就是它。
+- `loop_anims` 是 **GLB extras 与 `meta.json.anims` 的 loop 唯一来源**：`None` → `LOOP_ANIM_NAMES = frozenset({"Idle", "Walk", "Move"})`；legacy 单位经 `units._legacy_unit(...)` 传 `LEGACY_LOOP_ANIMS = frozenset({"Idle", "Walk", "Move", "Run"})`。两条产物都读同一个 `unit.loop_anims`（`model.anim_extras`），所以逐字段一致。
+- 动画数据结构的类型别名（仅标注用，运行时是普通 dict/list）：`Keyframe = tuple[float, float]`、`Keys = list[Keyframe]`、`NodeChannels = dict[str, Keys]`、`AnimationSpec = dict[str, NodeChannels]`、`AnimationSet = dict[str, AnimationSpec]`。
 
 **`nodes()` 的顺序即 glTF `nodes[]` 的顺序**，`build_glb` 用 `index_of = {n.name: i}` 反查；`scenes[0].nodes = [0]` 恒为根节点（所以 `root` 必须是最先被 `walk()` 到的——它是）。
 
@@ -76,7 +84,7 @@ return quat_mul(qz, quat_mul(qy, qx))     # q = qz ⊗ qy ⊗ qx
 
 - `mat_apply(m, v)` 手写展开 3×3 + 平移，不做齐次 w（平移量直接相加，等价于 w=1）。**不要**传入 w≠1 的矩阵（本仓库没有投影矩阵，不需要）。
 - `mat_mul(a, b)` 是 4×4 全乘（`a·b`）。层级累乘写法固定为 `mat_mul(parent_world, mat_trs(node.pos, node.rot, node.scale))`。
-- `glb._mat_inv(m)` 用高斯-约当求逆（奇异抛 `ValueError("矩阵奇异")`），只在静态烘焙里用。
+- `glb._mat_inv(m)` 用高斯-约当求逆（奇异抛 `GLBError("矩阵奇异：节点 scale 含 0，无法烘焙零件")`），只在静态烘焙里用。
 
 ---
 
@@ -123,9 +131,26 @@ if t >= keys[-1][0]: return keys[-1][1]     # 后置 clamp
 dur = max(所有通道最后一帧的时间)
 ```
 
-它决定：GLB 的 `animations[i].extras.duration`、`meta.json` 的 `anims[i].duration`、以及 `anim_strip` 的采样时间轴。**没有"整段时长"字段**，一个通道写长了整段就长。写 Walk 时若某个通道末帧是 0.36 而别的通道是 0.7，`_normalize_walk` 会按 0.7 统一缩放所有通道时间（相位不变）。
+它决定：GLB 的 `animations[i].extras.duration`、`meta.json` 的 `anims[i].duration`、以及 `anim_strip` 的采样时间轴。**没有"整段时长"字段**，一个通道写长了整段就长。写 Walk 时若某个通道末帧是 0.36 而别的通道是 0.7，`rts.normalize_walk` 会按 `WALK_DURATION = 0.7` 统一缩放所有通道时间（相位不变）——归一由 `rts.finalize` 强制调用，不在 `ra2_units` 里。
 
-### 3.5 关键帧书写范式（可直接抄）
+### 3.5 `anim_extras(unit, name, spec, *, loop_names=None)` — clip extras 唯一来源
+
+```python
+if loop_names is None:
+    loop_names = getattr(unit, "loop_anims", None) or LOOP_ANIM_NAMES
+extras = {"duration": round(anim_duration(spec), 3),
+          "loop": name in loop_names}
+cycle = (unit.meta or {}).get("walkCycleDistance")
+if name == "Walk" and cycle:
+    extras["cycleDistance"] = cycle
+return extras
+```
+
+- `glb.build_glb`（写 `animations[i].extras`）与 `main._meta_of`（写 `meta.json.anims`）**都调用它、都不传 `loop_names`**，走 `unit.loop_anims` 默认值。
+- `duration` 统一 `round(..., 3)`，GLB 与 `meta.json` 的数值/字符串一致（整数秒序列化为 `4` 而不是 `4.0`）；这是重构中唯一改变 GLB 字节的契约整理项。
+- 旧实现是 `glb.py` 与 `main.py` 各写一份 `loop` 判定，新增第四轨要改两处；现在只改 `Unit.loop_anims` / `LOOP_ANIM_NAMES` 一处（`tests/test_model.py:test_anim_extras_single_source`、`tests/test_pipeline.py` 两条同源断言钉住）。
+
+### 3.6 关键帧书写范式（可直接抄）
 
 ```python
 # 1) 车轮滚动：1 循环 360°，方向 -z（前进）
@@ -252,12 +277,12 @@ hand_l = mat_apply(mat_trs(grip, grot, (1,1,1)), (0.17, 0.03, 0.0))   # 护木�
 ## 5. 单位构造的完整范例（照这个骨架写新单位）
 
 ```python
-def build_ra2_allies_rhino():
-    # 1) 根节点 + 车体（通用零件）
-    root, wheels = _tracked_hull(3.35, 1.62, 0.5, S_BODY, S_DARK)
+def build_ra2_soviet_rhino():
+    # 1) 根节点 + 车体（通用零件）；Hull 带基准面，调用方不再抄魔法数
+    hull = _tracked_hull(3.35, 1.62, 0.5, S_BODY, S_DARK)
 
-    # 2) 炮塔（必须叫 turret，引擎会转它）
-    t = _turret_node(root, (0.1, 1.0, 0), (1.65, 1.4), 0.55, S_BODY)
+    # 2) 炮塔（必须叫 turret，引擎会转它）；pos 用 hull.deck_y 推出来
+    t = _turret_node(hull.root, (0.1, hull.deck_y + 0.03, 0), (1.65, 1.4), 0.55, S_BODY)
     _put(t, geom.wedge((0.6, 0.5, 1.0)), S_BODY, (1.05, 0.25, 0))
     _put(t, geom.box((0.5, 0.38, 1.1)),  S_BODY, (-1.0, 0.2, 0))
     _barrel(t, 2.1, 0.065)                       # 炮管节点名 barrel
@@ -265,14 +290,26 @@ def build_ra2_allies_rhino():
     # 3) 动画：Idle 不许动 turret；Move 里轮子反相滚动 + 车体颠簸
     anims = {
         "Idle": _turret_idle("hull", {"barrel": {"rz": [(0,0), (2.5,-1.5), (5,0)]}}),
-        "Move": {"hull": {"ty": [(0,0), (0.18,0.025), (0.36,0)]}, **_spin_anim(wheels)},
+        "Move": {"hull": {"ty": [(0,0), (0.18,0.025), (0.36,0)]}, **_spin_anim(hull.wheels)},
     }
 
-    # 4) 唯一出口：补三轨 / 统一 Walk 0.7s / 推断 meta
-    return _finalize("ra2_soviet_rhino", root, anims)
+    # 4) 唯一出口：补三轨 / 统一 Walk 0.7s / 推断 meta / 校验通道引用
+    return finalize("ra2_soviet_rhino", hull.root, anims)
 ```
 
-四个动作缺一不可：**根节点名（决定 Idle 的 bob 通道）→ `turret` 命名 → `_turret_idle` 不摇塔 → `_finalize` 出口**。
+四个动作缺一不可：**根节点名（决定 Idle 的 bob 通道）→ `turret` 命名 → `_turret_idle` 不摇塔 → `finalize` 出口**（`finalize` 从 `rts` 导入：`from .rts import finalize`）。
+
+`_tracked_hull(...)` 返回 `Hull`（frozen dataclass，见 `ra2_units.py:Hull`）：
+
+| 字段 | 含义 |
+|---|---|
+| `root` | 根节点（`Node("hull")`） |
+| `wheels` | 18 个轮节点名（14 负重轮 + 4 惰/主动轮），直接喂 `_spin_anim` |
+| `deck_y` | 车体顶面世界 y（= `_HULL_CENTER_Y + h/2`），放炮塔/上层建筑的基准 |
+| `half_z` | 履带/负重轮中心的 z 绝对值 |
+| `skirt_z` | 侧裙外表面的 z 绝对值（= `half_z + _SKIRT_OUTSET`） |
+
+`_turret_node(root, pos, size=(1.5,1.3), h=0.5, color=A_BODY)` 的 `pos` 是**必填**参数；调用方写 `(x, hull.deck_y + 0.0x, 0)` 这类基准面相对值，不记绝对高度。
 
 ---
 
@@ -281,12 +318,13 @@ def build_ra2_allies_rhino():
 | 现象 | 原因 |
 |---|---|
 | GLB 里模型站着，sprite 里躺着（或差 90°） | `euler_to_quat` 与 `mat_trs` 的旋转顺序不一致（改了一处没改另一处） |
-| 动画"没生效"但 GLB 有 channel | 通道写在了不存在的节点名上：`sample_anim` 静默忽略，`build_glb` 的 `unit.find()` 才会 KeyError |
-| 动画通道打到别的部件 | 节点重名（`index_of` 字典覆盖） |
+| 动画"没生效"但 GLB 有 channel | 通道写在了不存在的节点名上：`sample_anim` 静默忽略；走 `finalize` 的会在出口直接 `ContractError`，`build_glb` 的 `_require` 是第二道 |
+| 动画通道打到别的部件 | 节点重名（`index_of` 字典覆盖；`build_glb` 开头 `_check_unique_names` 会拦） |
 | 播完卡在异常姿态 | 非循环 clip 末帧没有回到基础值 |
 | 旋转"抄近路"或抖动 | 关键帧跨 ±180°，欧拉线性插值走错方向 |
 | 手穿过身体 | IK 的 pole 选在错误一侧（肘反向弯） |
 | 腿像"拖地" | 膝关节通道只写了 thigh，没写 shin（膝盖不会弯） |
 | 轮子倒转 | `rz` 用了 +360 而不是 -360 |
-| Walk 有的快有的慢 | 直接写了 `anims` 没走 `_finalize`（`_normalize_walk` 未执行） |
+| Walk 有的快有的慢 | 直接返回 `Unit(...)` 绕过 `rts.finalize`（`normalize_walk` 未执行） |
 | 引擎里炮塔乱转 | Idle 里驱动了 `turret`（必须用 `_turret_idle`） |
+| 引擎把 squid/drone 当建筑 | 类型推断是关键词猜，用 `finalize(..., unit_type="sea"/"air")` 显式覆盖（07 篇 §6） |
