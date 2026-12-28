@@ -21,7 +21,7 @@ python -m proc.main ra2_allies_grizzly --dirs 16 --anim   # 单个单位 + 动�
 python -m proc.main --legacy     # 追加 6 个 legacy 单位 → generated/legacy/
 python -m proc.check_symmetry    # z 镜像对称审计
 
-python -m unittest discover -s tests -t .   # 56 个测试（零第三方依赖；兼容 pytest）
+python -m unittest discover -s tests -t .   # 67 个测试（零第三方依赖；兼容 pytest）
 ```
 
 ## 仓库结构
@@ -31,15 +31,18 @@ proc/                 生成器源码（纯 Python）
   rts.py              RTS 契约唯一实现：三轨 / Walk 归一 / Fire 自动 / meta 推断与覆盖
   model.py            Node/Unit、矩阵与四元数、动画采样、anim_extras
   geom.py             8 个几何原语 + 变换/镜像/合并 + 共享面法线内核
-  glb.py              手写 GLB 导出与 verify_glb 门禁（GLBError，python -O 下仍生效）
-  render.py           斜轴软光栅 painter（共享视窗 + RGB bleed）
+  glb.py              手写 GLB 导出与 verify_glb 门禁（GLBError，python -O 下仍生效；P1 内嵌贴图）
+  texture.py          P1：程序化贴图（迷彩/金属/橡胶/玻璃/编号贴花）+ 共享 UV 投影
+  render.py           斜轴软光栅 painter（共享视窗 + RGB bleed；P1 带贴图面逐像素采样）
+  textured_demo.py    P1 对照演示单位（同一 grizzly 几何 + 贴图，不注册进 59 单位）
   ra2_units.py        59 个 RA2 单位
   units.py            6 个 legacy 写实单位
   main.py / build_ra2.py / check_symmetry.py   三个入口
   docs/               技术文档（从 README.md 开始）
-tests/                56 个 unittest + tests/golden/glb_sha256.json 二进制基线
+tests/                67 个 unittest + tests/golden/glb_sha256.json 二进制基线
 generated/            产物：glb/（59 RA2）、sprites/、anim/；legacy/ 下是 6 个 legacy
 tools/validate_glb.mjs  可选 Khronos glTF-Validator 外部校验（node，不进入运行依赖）
+tools/demo_textured.py  P1 对照：生成带贴图 GLB + plain/textured 对照图
 ```
 
 ## 契约速查
@@ -51,6 +54,8 @@ tools/validate_glb.mjs  可选 Khronos glTF-Validator 外部校验（node，不�
   推断不准时在出口传 `finalize(..., unit_type="sea")` 显式覆盖。
 - GLB extras 与 sprite `meta.json` 的 `anims` 逐字段一致（同一 `anim_extras` 产出）。
 - 引擎播放速率：`rate = speed / (cycleDistance / duration)`。
+- **P1 贴图**：`geom.textured(mesh, "camo")` → GLB 内嵌 PNG（images/textures）与 sprite 逐像素采样；
+  UV 只有 `triplanar` / `decal` 两种，程序化生成、零外部素材。演示见 `tools/demo_textured.py`。
 
 ## 已知边界
 

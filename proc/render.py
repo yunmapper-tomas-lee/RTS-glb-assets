@@ -12,10 +12,11 @@
   "已填色像素的邻接前沿"，结果与逐次全图扩散逐位一致，但不再对整幅图做 float 运算。
 """
 import math
+from functools import lru_cache
 
 from PIL import Image, ImageDraw
 
-from . import geom
+from . import geom, texture
 from .model import anim_duration, mat_apply, mat_identity, mat_mul, mat_trs, sample_anim
 
 # 投影参数：仰角 = atan(h / (√2·d))，h=1.4 ≈ 44.7°
@@ -54,7 +55,10 @@ def validate_dirs(dirs):
 
 
 def _world_parts(unit, pose):
-    """[(rgb, [世界顶点], faces, shiny)]——一帧只遍历一次节点树。"""
+    """[(rgb, [世界顶点], faces, shiny, mesh)]——一帧只遍历一次节点树。
+
+    带 mesh 是为了让 P1 贴图面知道 texture/uv_mode；无贴图时下游完全忽略它。
+    """
     out = []
 
     def rec(node, parent_m):
@@ -65,7 +69,7 @@ def _world_parts(unit, pose):
         m = mat_mul(parent_m, mat_trs(pos, rot, sc))
         for mesh, color, shiny in node.parts:
             verts = [mat_apply(m, v) for v in mesh.verts]
-            out.append((color, verts, mesh.faces, shiny))
+            out.append((color, verts, mesh.faces, shiny, mesh))
         for c in node.children:
             rec(c, m)
 
@@ -86,15 +90,27 @@ def _project(v):
             v[0] * EY[0] + v[1] * EY[1] + v[2] * EY[2])
 
 
-def _mesh_faces(color, verts, faces, shiny=False, center=None):
-    """返回 [(depth, [屏幕点], fill_rgb, edge_rgb)]。法线走 geom 共享内核（已朝外校准）。"""
+def _mesh_faces(color, verts, faces, shiny=False, center=None, *, mesh=None, uv_verts=None):
+    """返回 [(depth, [屏幕点], fill, edge, tex)]。
+
+    tex=None 时与旧实现完全一致（多边形填充）；tex=(array, uvs, wrap, light) 时由
+    `_draw_textured` 做逐像素采样。UV 用**未旋转**的世界坐标（uv_verts）计算，
+    否则纹理随方向滑动。法线仍走 geom 共享内核（已朝外校准）。
+    """
     if not verts:
         return []
     if center is None:
         center = geom.centroid(verts)
     r, g, b = color
+    tex_name = mesh.texture if mesh is not None else None
+    tex = texture.get(tex_name) if tex_name else None
+    uv_src = uv_verts if uv_verts is not None else verts
+    bbox = None
+    if tex is not None and mesh.uv_mode == "decal":
+        bbox = texture.bbox_of(uv_src)
+    valid = [f for f in faces if len(f) >= 3]
     out = []
-    for w, n, fc, _area in geom.iter_world_faces(verts, faces, center):
+    for face, (w, n, fc, _area) in zip(valid, geom.iter_world_faces(verts, faces, center)):
         depth = fc[0] * CAM[0] + fc[1] * CAM[1] + fc[2] * CAM[2]
         facing = n[0] * CAM[0] + n[1] * CAM[1] + n[2] * CAM[2]
         # 单位法线后再比阈值：角度判据，小部件不会因 |n| 太小被整体误杀
@@ -111,7 +127,16 @@ def _mesh_faces(color, verts, faces, shiny=False, center=None):
         fill = (int(min(fr, 255)), int(min(fg, 255)), int(min(fb, 255)))
         edge = (int(fr * 0.58), int(fg * 0.58), int(fb * 0.58))
         sp = [_project(v) for v in w]
-        out.append((depth, sp, fill, edge))
+        tex_face = None
+        if tex is not None:
+            wuv = [uv_src[i] for i in face]
+            nx, ny, nz = geom.newell_normal(wuv)
+            ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+            n_uv = (nx / ln, ny / ln, nz / ln)
+            uvs = texture.face_uvs(wuv, n_uv, bbox, mode=mesh.uv_mode,
+                                   scale=mesh.uv_scale, wrap=mesh.uv_wrap)
+            tex_face = (_tex_array(tex.name), uvs, mesh.uv_wrap, light)
+        out.append((depth, sp, fill, edge, tex_face))
     return out
 
 
@@ -125,9 +150,10 @@ def _collect_from_parts(parts, yaw_deg):
         return (x * cth + z * sth, y, -x * sth + z * cth)
 
     all_faces = []
-    for color, verts, faces, sh in parts:
+    for color, verts, faces, sh, mesh in parts:
         rv = [yaw_v(v) for v in verts]
-        all_faces.extend(_mesh_faces(color, rv, faces, shiny=sh))
+        all_faces.extend(_mesh_faces(color, rv, faces, shiny=sh,
+                                     mesh=mesh, uv_verts=verts))
     return all_faces
 
 
@@ -141,8 +167,8 @@ def _collect(unit, yaw_deg, pose):
 
 def _lock_of(all_faces, cell, pad):
     """视窗锁定：(scale, ox, oy)。同一锁定的多帧共用比例与锚点，位移才可见。"""
-    xs = [p[0] for _d, sp, _f, _e in all_faces for p in sp]
-    ys = [p[1] for _d, sp, _f, _e in all_faces for p in sp]
+    xs = [p[0] for f in all_faces for p in f[1]]
+    ys = [p[1] for f in all_faces for p in f[1]]
     min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
     span = max(max_x - min_x, max_y - min_y) or 1.0   # 退化（单点/退化面）时不除零
     scale = cell * SS * (1 - 2 * pad) / span
@@ -204,7 +230,17 @@ def _bleed_rgb(img, iters=12):
     return Image.fromarray(arr, "RGBA")
 
 
+@lru_cache(maxsize=None)
+def _tex_array(name):
+    """贴图 → (H,W,3) uint8（按名字缓存，避免每帧重复解码）。"""
+    return texture.get(name).array()
+
+
 def _draw(all_faces, lock, cell):
+    """有贴图面时走 numpy 逐像素光栅；否则保持原 painter 多边形填充（字节不变）。"""
+    if any(len(f) > 4 and f[4] is not None for f in all_faces):
+        return _draw_textured(all_faces, lock, cell)
+
     scale, ox, oy = lock
 
     def to_px(p):
@@ -215,7 +251,8 @@ def _draw(all_faces, lock, cell):
     draw = ImageDraw.Draw(img)
 
     all_faces.sort(key=lambda f: f[0])
-    for _d, sp, fill, edge in all_faces:
+    for f in all_faces:
+        _d, sp, fill, edge = f[0], f[1], f[2], f[3]
         draw.polygon([to_px(p) for p in sp], fill=fill + (255,), outline=edge + (255,))
 
     img = _bleed_rgb(img)
@@ -226,6 +263,118 @@ def _draw(all_faces, lock, cell):
     out = rgb_s.convert("RGBA")
     out.putalpha(a_s)
     return out
+
+
+def _draw_textured(all_faces, lock, cell):
+    """P1：带贴图面用 numpy 逐像素采样（最近邻 + 面级光照），保持 painter 深度顺序。
+
+    - UV 在模型空间是仿射的（三平面/贴花都是），所以按面用 3 个顶点解出
+      u=a·x+b·y+c / v=d·x+e·y+f，再对包围盒整块向量化求值——比逐三角形快得多；
+    - 无贴图面仍按 fill 填充；不画描边（texture 细节替代）；
+    - 输出仍走同一套 bleed + RGB/alpha 分离缩放；
+    - 目前不做逐像素 z-buffer：遮挡仍由画家算法（面心深度排序）决定（P1 的下一步）。
+    """
+    import numpy as np
+    scale, ox, oy = lock
+    size = cell * SS
+    rgb = np.zeros((size, size, 3), np.float32)
+    alpha = np.zeros((size, size), np.float32)
+
+    all_faces.sort(key=lambda f: f[0])
+    for face in all_faces:
+        sp = np.array([[p[0] * scale + ox, p[1] * scale + oy] for p in face[1]], np.float32)
+        tex_face = face[4] if len(face) > 4 else None
+        if tex_face is None:
+            _raster_poly(rgb, alpha, sp, fill_rgb=face[2])
+        else:
+            arr, uvs, wrap, light = tex_face
+            _raster_poly(rgb, alpha, sp, uvs=uvs, wrap=wrap, tex_arr=arr, light=light)
+
+    rgb8 = np.clip(rgb, 0, 255).astype(np.uint8)
+    a8 = np.where(alpha > 0, 255, 0).astype(np.uint8)
+    rgba = np.dstack([rgb8, a8])
+    img = Image.fromarray(rgba, "RGBA")
+    img = _bleed_rgb(img)
+    rgb_s = img.convert("RGB").resize((cell, cell), Image.LANCZOS)
+    a_s = img.getchannel("A").resize((cell, cell), Image.LANCZOS)
+    out = rgb_s.convert("RGBA")
+    out.putalpha(a_s)
+    return out
+
+
+def _affine_uv(px, uvs):
+    """由面的 3 个顶点解出 u(x,y)/v(x,y) 的仿射系数（UV 在模型空间是仿射的）。"""
+    x0, y0 = px[0]
+    for i in range(1, len(px) - 1):
+        x1, y1 = px[i]
+        x2, y2 = px[i + 1]
+        det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if abs(det) < 1e-9:
+            continue
+        u0, v0 = uvs[0]
+        u1, v1 = uvs[i]
+        u2, v2 = uvs[i + 1]
+        a = ((u1 - u0) * (y2 - y0) - (u2 - u0) * (y1 - y0)) / det
+        b = ((x1 - x0) * (u2 - u0) - (x2 - x0) * (u1 - u0)) / det
+        c = u0 - a * x0 - b * y0
+        d = ((v1 - v0) * (y2 - y0) - (v2 - v0) * (y1 - y0)) / det
+        e = ((x1 - x0) * (v2 - v0) - (x2 - x0) * (v1 - v0)) / det
+        f = v0 - d * x0 - e * y0
+        return a, b, c, d, e, f
+    return None
+
+
+def _raster_poly(rgb, alpha, px, *, uvs=None, wrap="repeat", tex_arr=None,
+                 light=1.0, fill_rgb=None):
+    """凸多边形光栅化：边函数求掩码 + 仿射 UV 采样。写入 canvas（画家顺序覆盖）。"""
+    import numpy as np
+    H, W = alpha.shape
+    minx = max(int(math.floor(float(px[:, 0].min()))), 0)
+    maxx = min(int(math.ceil(float(px[:, 0].max()))), W - 1)
+    miny = max(int(math.floor(float(px[:, 1].min()))), 0)
+    maxy = min(int(math.ceil(float(px[:, 1].max()))), H - 1)
+    if maxx < minx or maxy < miny:
+        return
+    xs = np.arange(minx, maxx + 1, dtype=np.float32)[None, :]
+    ys = np.arange(miny, maxy + 1, dtype=np.float32)[:, None]
+    n = len(px)
+    area = 0.0
+    for i in range(n):
+        x1, y1 = px[i]
+        x2, y2 = px[(i + 1) % n]
+        area += x1 * y2 - x2 * y1
+    if abs(area) < 1e-6:
+        return
+    sign = 1.0 if area > 0 else -1.0
+    inside = np.ones((maxy - miny + 1, maxx - minx + 1), dtype=bool)
+    for i in range(n):
+        x1, y1 = px[i]
+        x2, y2 = px[(i + 1) % n]
+        cross = (x2 - x1) * (ys - y1) - (y2 - y1) * (xs - x1)
+        inside &= (cross * sign) >= 0
+    if not inside.any():
+        return
+    sub = rgb[miny:maxy + 1, minx:maxx + 1]
+    amask = alpha[miny:maxy + 1, minx:maxx + 1]
+    if tex_arr is None:
+        sub[inside] = np.asarray(fill_rgb, np.float32)
+    else:
+        coef = _affine_uv(px, uvs)
+        if coef is None:
+            return
+        a, b, c, d, e, f = coef
+        u = a * xs + b * ys + c
+        v = d * xs + e * ys + f
+        th, tw = tex_arr.shape[:2]
+        if wrap == "clamp":
+            tx = np.clip((u * tw).astype(np.int32), 0, tw - 1)
+            ty = np.clip((v * th).astype(np.int32), 0, th - 1)
+        else:
+            tx = np.floor(u * tw).astype(np.int32) % tw
+            ty = np.floor(v * th).astype(np.int32) % th
+        col = tex_arr[ty, tx].astype(np.float32) * light
+        sub[inside] = col[inside]
+    amask[inside] = 1.0
 
 
 def render_unit(unit, yaw_deg=0.0, anim_name=None, t=0.0, cell=512, pad=0.06, lock=None):

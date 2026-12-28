@@ -7,11 +7,17 @@ import math
 
 
 class Mesh:
-    __slots__ = ("verts", "faces")
+    __slots__ = ("verts", "faces", "texture", "uv_mode", "uv_scale", "uv_wrap")
 
-    def __init__(self, verts, faces):
+    def __init__(self, verts, faces, *, texture=None, uv_mode="triplanar",
+                 uv_scale=1.0, uv_wrap="repeat"):
         self.verts = verts          # list[(x, y, z)]
         self.faces = faces          # list[list[int]]
+        # P1：可选贴图。texture 是 proc.texture.TEXTURES 的键；None = 沿用顶点色。
+        self.texture = texture
+        self.uv_mode = uv_mode      # "triplanar" | "decal"
+        self.uv_scale = uv_scale
+        self.uv_wrap = uv_wrap      # "repeat" | "clamp"
 
 
 def box(size):
@@ -180,24 +186,43 @@ def hexa(corners):
 
 def mirrored_z(mesh):
     """关于 z=0 平面镜像（反转环绕序，保持面朝外）。"""
-    return Mesh([(x, y, -z) for (x, y, z) in mesh.verts], [f[::-1] for f in mesh.faces])
+    return Mesh([(x, y, -z) for (x, y, z) in mesh.verts], [f[::-1] for f in mesh.faces],
+                texture=mesh.texture, uv_mode=mesh.uv_mode,
+                uv_scale=mesh.uv_scale, uv_wrap=mesh.uv_wrap)
 
 
 def transformed(mesh, offset=(0, 0, 0), rot_deg=(0, 0, 0), scale=(1, 1, 1)):
     """复制 mesh 并做 TRS（先缩放、后旋转 x→y→z、再平移）。"""
     from .model import mat_apply, mat_trs
     m = mat_trs(offset, rot_deg, scale)
-    return Mesh([mat_apply(m, v) for v in mesh.verts], [list(f) for f in mesh.faces])
+    return Mesh([mat_apply(m, v) for v in mesh.verts], [list(f) for f in mesh.faces],
+                texture=mesh.texture, uv_mode=mesh.uv_mode,
+                uv_scale=mesh.uv_scale, uv_wrap=mesh.uv_wrap)
 
 
 def merge(meshes):
-    """合并多个 mesh（共享几何不再独立变换）。"""
+    """合并多个 mesh（共享几何不再独立变换）。贴图属性全一致时保留，否则清空。"""
     verts, faces = [], []
     for m in meshes:
         base = len(verts)
         verts.extend(m.verts)
         faces.extend([[base + i for i in f] for f in m.faces])
-    return Mesh(verts, faces)
+    attrs = [(m.texture, m.uv_mode, m.uv_scale, m.uv_wrap) for m in meshes]
+    if attrs and all(a == attrs[0] for a in attrs):
+        tex, mode, scale, wrap = attrs[0]
+    else:
+        tex, mode, scale, wrap = None, "triplanar", 1.0, "repeat"
+    return Mesh(verts, faces, texture=tex, uv_mode=mode, uv_scale=scale, uv_wrap=wrap)
+
+
+def textured(mesh, name, *, uv_mode=None, uv_scale=None, uv_wrap=None):
+    """给 mesh 挂一张贴图（返回副本，不改原 mesh）。P1 的入口。"""
+    from . import texture as tex
+    t = tex.get(name)
+    return Mesh(mesh.verts, mesh.faces, texture=name,
+                uv_mode=uv_mode or t.uv_mode,
+                uv_scale=t.uv_scale if uv_scale is None else uv_scale,
+                uv_wrap=uv_wrap or t.wrap)
 
 
 # ========== 面法线 / 朝外校准（GLB 导出与 sprite 渲染共用的唯一实现） ==========

@@ -28,6 +28,13 @@
 - 面法线 / 朝外校准 / fan 三角化只有一份实现（geom.iter_faces），GLB 与 sprite 共用。
 - GLB 顶点：POSITION/NORMAL（auto-smooth 30°）/TEXCOORD_0（三平面 UV_SCALE=0.5）/COLOR_0（albedo）。
 
+## 贴图（P1，texture.py）
+- `geom.textured(mesh, "camo")` 给 mesh 挂程序化贴图；`uv_mode="triplanar"`（平铺）或 `"decal"`（0..1 贴花）。
+- `glb.py` 把 PNG 内嵌为 images/textures/samplers，按 (shiny, texture, wrap) 派生材质与 primitive；
+  无贴图单位不写这些数组（产物字节与重构前一致）。
+- `render.py` 对带贴图面走 numpy 逐像素采样（`_draw_textured`），无贴图面仍走原 painter。
+- 演示：`python tools/demo_textured.py` → `generated/demo_textured/`。
+
 ## 校验与测试
 - build_glb / verify_glb 用 GLBError + _require 报错（不是 assert），python -O 不会阉割门禁。
 - 测试：python -m unittest discover -s tests -t .（或 pytest）；golden 哈希在 tests/golden/。

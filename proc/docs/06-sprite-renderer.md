@@ -43,7 +43,7 @@ def _project(v):  return (dot(v, EX), dot(v, EY))
 
 ## 2. 每个面的处理
 
-`_mesh_faces(color, verts, faces, shiny=False, center=None)` 返回 `[(depth, [屏幕点], fill, edge)]`：
+`_mesh_faces(color, verts, faces, shiny=False, center=None, *, mesh=None, uv_verts=None)` 返回 `[(depth, [屏幕点], fill, edge, tex)]`（`tex=None` 时与旧实现一致；带贴图的面 `tex=(贴图数组, 逐顶点UV, wrap, 光照系数)`）：
 
 1. **世界法线 + 朝外校准**：走 `geom.iter_world_faces(verts, faces, center)`（与 GLB 共用的共享面内核，见 03 篇 §3；`center` 缺省 = 该 mesh 世界坐标顶点均值）。重构前 render 自己写了一份 Newell/朝外/归一化，现已删除。
 2. **深度**：`depth = dot(面心, CAM)`。
@@ -196,6 +196,29 @@ out.putalpha(a_s)                             # 再合成
 
 ---
 
+## 5.5 P1：带贴图的面（逐像素采样）
+
+P1 起，`Mesh.texture != None` 的面不再用 PIL 多边形填充，改走 `render._draw_textured`（numpy）：
+
+```
+world_parts（含 mesh） → _mesh_faces 计算逐顶点 UV（模型空间，未旋转）
+                      → 按面心深度排序（painter）
+                      → _raster_poly：凸多边形边函数掩码 + 仿射 UV 采样贴图 × 面级光照
+                      → 与旧路径共用 _bleed_rgb + RGB/alpha 分离缩放
+```
+
+要点：
+
+- **UV 用未旋转的模型空间顶点**（`_collect_from_parts` 把旋转前坐标传给 `_mesh_faces`），否则纹理随朝向滑动；
+- UV 在模型空间是仿射的（三平面/贴花都是），所以按面用 3 个顶点解 `u=a·x+b·y+c`，对包围盒整块向量化求值——比逐三角形快约 2.5×（grizzly 512 tile：9.8s → 4.1s，含 bleed/缩放）；
+- **无贴图路径完全不变**：59 个正式单位的 sprite 仍走 PIL 多边形（像素与重构前逐位一致，有测试兜底）；
+- 带贴图路径目前**没有 z-buffer**（仍按 painter 面顺序覆盖）、**最近邻采样**（无 mipmap）；这是 P1 的已知边界，P1.5 再补；
+- 描边（edge）在贴图路径省略，靠贴图细节与光照代替。
+
+实际效果对照：`python tools/demo_textured.py` → `generated/demo_textured/{compare_yaw0,compare_4dir}.png`（plain 顶点色 vs 迷彩/编号贴图）。
+
+---
+
 ## 6. 三种输出函数
 
 ### 6.1 `render_unit(unit, yaw_deg=0.0, anim_name=None, t=0.0, cell=512, pad=0.06, lock=None)`
@@ -247,13 +270,15 @@ tiles = [_draw(fs, lock, cell) for fs in collected]
 
 | 局限 | 症状 | 应对 |
 |---|---|---|
-| 无 z-buffer（painter） | 穿插面绘制顺序错误 | 避免深度交叉；拆小面片（§3） |
+| 无 z-buffer（painter） | 穿插面绘制顺序错误；P1 贴图路径同样没有逐像素深度 | 避免深度交叉；拆小面片（§3）；P1.5 可加 depth buffer |
+| 贴图最近邻、无 mipmap | 远处/斜视角纹理闪烁 | 当前 demo 尺寸不明显；P1.5 做双线性 + mipmap |
+| 贴图路径省略描边 | 轮廓不如顶点色路径"硬" | 需要时用 texture 里画深色边缘，或 P1.5 在光栅后加 edge pass |
 | 逐面平直着色 | 曲面有可见棱（球、loft） | 提高段数；或接受 RA2 硬朗风格 |
 | 无阴影/无环境光遮蔽 | 底部没有"贴地"感 | `edge` 描边 + 引擎侧画阴影（本项目刻意移除阴影管线） |
 | 无透视 | 近大远小不存在 | 设计如此（等轴测） |
-| 依赖 numpy | 无 numpy 时渲染直接失败 | 装 numpy 或改写 bleed |
+| 依赖 numpy | 无 numpy 时渲染直接失败（贴图路径也依赖它） | 装 numpy 或改写 bleed/光栅 |
 | 只支持绕 y 旋转的相机 | 不能出俯视图/仰视图 | 改 `CAM`（但 `EY` 推导依赖 up=+y 与 45° 对称，需同步改） |
-| `_bleed_rgb` 是渲染瓶颈 | 单 tile 约 0.6 s（占 ~85%），32 向整单位约 22–25 s | 减 `cell`/减 `SS`、只渲关键方向；或进一步做增量/并行（当前未做） |
+| `_bleed_rgb` 仍是主要开销 | 单 tile 约 0.6 s；顶点色路径 32 向整单位约 22–25 s，贴图路径单 tile 约 4 s | 减 `cell`/减 `SS`、只渲关键方向；P1.5 再做增量/并行 |
 | 开壳/偏心多体的朝外校准 | 缺面或整片翻向内侧 | 共享面内核的已知局限（03 篇 §3.2）；拆件/避免 `arc` 壳 |
 
 ---

@@ -104,7 +104,7 @@ python -m proc.main ra2_soviet_rhino --dirs 8 --anim
 ```powershell
 python -m proc.build_ra2          # 全部（约 4.5–5.7 s）
 python -m proc.check_symmetry     # 全部（约 1 s）
-python -m unittest discover -s tests -t .    # 56 case，约 13–18 s；几何变化会触发 golden 差异
+python -m unittest discover -s tests -t .    # 67 case，约 13–18 s；几何变化会触发 golden 差异
 ```
 
 把新单位补进 07 篇 §7 的清单表（值从 GLB 里读，不要手猜）：
@@ -317,6 +317,7 @@ anims["Walk"]["turret"] = {"ry": [(0, 0), (0.35, 4), (0.7, 0)]}    # 行进中�
 | sprite 每个方向独立计算视窗 | `render_dirs` 两阶段：并集一次 `_lock_of`，所有方向共用（06 篇 §4.2） |
 | `duration` 精度不一致 | 统一 `model.anim_extras` 的 `round(..., 3)`，GLB 与 meta.json 同源 |
 | legacy 6 单位 loop 契约双份 | `Unit.loop_anims` + `units._legacy_unit` + `LEGACY_LOOP_ANIMS`，GLB extras 与 meta.json 逐字段一致 |
+| 无贴图能力（P1） | `proc/texture.py` + `geom.Mesh.texture/uv_mode` + GLB 内嵌 PNG（`images/textures/samplers`）+ render 逐像素采样；`tools/demo_textured.py` 出对照图，Khronos 校验 errors=0 |
 
 **仍成立的问题 / 风险**：
 
@@ -328,7 +329,8 @@ anims["Walk"]["turret"] = {"ry": [(0, 0), (0.35, 4), (0.7, 0)]}    # 行进中�
 | 4 | 低 | **legacy `grizzly_tank` 的 `Move` 里有一条恒 0 的 `turret` 通道** | `units.build_grizzly_tank` 遗留 | 多 1 条 channel（≈8 字节），无害 | 删掉 `move["turret"] = {"ry": [(0,0),(0.7,0)]}`（属 legacy 的 `grizzly_tank`，不在 RA2 的 `ra2_allies_grizzly`；见 07 篇 §7.3） |
 | 5 | 提示 | **`wedge(axis=...)` 参数无效** | `geom.wedge` | 误以为能转 | 用 `transformed(rot_deg=...)`；或删掉该死参数（会破坏调用方兼容，当前无人传） |
 | 6 | 提示 | **开壳/偏心多体的朝外校准** | `geom.iter_world_faces` | `loft(arc=...)` 或 `merge` 后的多体可能整片翻向内侧 | 拆件/避免 arc 壳；或按子体分别 `_put`（03 篇 §3.2） |
-| 7 | 提示 | **`render._bleed_rgb` 是出图瓶颈** | `render._bleed_rgb` | 单 tile 约 0.6 s（占 ~85%），32 向约 22–25 s/单位 | 减 `cell`/`SS`、只渲关键方向；或并行/增量（当前未做） |
+| 7 | 提示 | **`render._bleed_rgb` 是出图瓶颈** | `render._bleed_rgb` | 顶点色路径单 tile 约 0.6 s；贴图路径单 tile 约 4 s（grizzly 512px） | 减 `cell`/`SS`、只渲关键方向；P1.5 做双线性/mipmap 与 z-buffer 时一起优化 |
+| 7b | 提示 | **P1 贴图路径无 z-buffer / 最近邻 / 无描边** | `render._draw_textured` | 穿插面仍按画家顺序覆盖；远处纹理可能闪烁；轮廓不如顶点色路径硬 | P1.5：depth buffer + 双线性/mipmap + 可选 edge pass（详见 05 篇 §8.5） |
 | 8 | 提示 | **`check_symmetry` 未知单位名直接 `KeyError`** | `check_symmetry.main` | 无友好提示（审计入口） | 传 `RA2_BUILDERS` 里存在的名字；或按 `main` 的方式先查表 |
 | 9 | 提示 | **`--legacy` 时与 RA2 重名会拒绝启动** | `main._registry` | 当前两张表无交集，属保护 | 正常；新增 legacy 单位时避开 RA2 名字 |
 | 10 | 提示 | **sprite 未全量生成** | `generated/sprites/` | 当前只有 `ra2_allies_grizzly`（32 向）；legacy 6 个有 32 向 | 需要时跑 `python -m proc.main`（约 22 分钟量级）；文档不要写死 sprite 数量 |

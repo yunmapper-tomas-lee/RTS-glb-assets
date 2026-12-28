@@ -302,7 +302,7 @@ return {"name": unit.name,
 # 示例（GitHub Actions / GitLab CI 同理）
 - run: pip install -e ".[dev]"            # pillow + numpy（+ 可选 pytest）
 - name: 单元测试 + golden 基线
-  run: python -m unittest discover -s tests -t .     # 56 个 case，约 13–18 s；非 0 即失败
+  run: python -m unittest discover -s tests -t .     # 67 个 case，约 13–18 s；非 0 即失败
 - name: GLB 合规门禁
   run: python -m proc.build_ra2                      # 退出码 1 即失败（三轨/节点名唯一/unitType/旧轮命名/结构/顶点上限）
 - name: 对称审计
@@ -311,7 +311,7 @@ return {"name": unit.name,
   run: git diff --exit-code -- generated/             # 保证入库产物与代码同步
 ```
 
-- 测试（`tests/`，56 case）已经覆盖"节点名唯一 / 三轨 / Walk 0.7s / meta 合法 / GLB 结构 / golden 哈希 / CLI 端到端 / legacy 隔离"，**不再需要手写一次性检查脚本**（旧文档里"建议再加一条节点名唯一性检查"已由 `tests/test_assets.py:test_node_names_unique` 与 `check_rts` 覆盖）。
+- 测试（`tests/`，67 case）已经覆盖"节点名唯一 / 三轨 / Walk 0.7s / meta 合法 / GLB 结构 / golden 哈希 / CLI 端到端 / legacy 隔离"，**不再需要手写一次性检查脚本**（旧文档里"建议再加一条节点名唯一性检查"已由 `tests/test_assets.py:test_node_names_unique` 与 `check_rts` 覆盖）。
 - `python -m proc.build_ra2` 与 `tests/test_glb.py:test_generated_dir_matches_builders` 一起保证"入库 GLB 与当前 builder 一致"。
 - 可选外部校验（需自备 node/npm）：`node tools/validate_glb.mjs` 调 Khronos glTF-Validator 校验 `generated/glb` 与 `generated/legacy/glb`，实测 **65/65 个 GLB errors=0 / warnings=0**（59 RA2 + 6 legacy）；退出码 0/1/2 = 无 error / 有 error / 运行失败。它覆盖 `verify_glb` 不做的数值级校验，适合进 CI 前跑一次，**不是运行依赖**。
 - 仓库远端：`origin = https://github.com/yunmapper-tomas-lee/RTS-glb-assets`（默认分支 `main`；本地分支为 `master`，推送时推 `main`）。

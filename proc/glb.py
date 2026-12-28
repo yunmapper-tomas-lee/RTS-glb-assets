@@ -11,7 +11,7 @@ import json
 import math
 import struct
 
-from . import geom
+from . import geom, texture
 from .model import _lerp_keys, anim_extras, euler_to_quat
 
 CHUNK_JSON = 0x4E4F534A
@@ -75,6 +75,7 @@ def _build_geom(items, smooth_deg=30.0):
     """items=[(mesh, color, xf)] → weld + auto-smooth 后的 (pos, nrm, uv, col, idx)。
 
     - tri soup：逐面 fan 三角化、逐面 flat 法线（共享内核 geom.iter_faces 已做朝外校准）
+    - UV：无贴图走原三平面 `_tri_uv`（字节与重构前一致）；有贴图走 texture.face_uvs
     - weld：(量化 pos, 量化 uv, 量化 color) 合并同顶点
     - auto-smooth：同顶点面法线按 smooth_deg 聚簇，簇内平均 → box 角锐利、球面平滑
     """
@@ -84,11 +85,24 @@ def _build_geom(items, smooth_deg=30.0):
     for mesh, color, xf in items:
         r, g, b = color
         cc = (r / 255.0, g / 255.0, b / 255.0)
+        # P1：贴花模式需要该部件（世界坐标）的包围盒；三平面模式不需要
+        bbox = None
+        if mesh.texture is not None:
+            if xf is not None:
+                from .model import mat_apply
+                bbox = texture.bbox_of([mat_apply(xf, v) for v in mesh.verts])
+            else:
+                bbox = texture.bbox_of(mesh.verts)
         for w, nrm, _fc, _area in geom.iter_faces(mesh, xf):
             base = len(soup_p)
-            for v in w:
+            if mesh.texture is None:
+                uvs = None
+            else:
+                uvs = texture.face_uvs(w, nrm, bbox, mode=mesh.uv_mode,
+                                       scale=mesh.uv_scale, wrap=mesh.uv_wrap)
+            for i, v in enumerate(w):
                 soup_p.append(v)
-                soup_uv.append(_tri_uv(v, nrm))
+                soup_uv.append(_tri_uv(v, nrm) if uvs is None else uvs[i])
                 soup_c.append(cc)
             for i in range(1, len(w) - 1):
                 tris.append((base, base + i, base + i + 1))
@@ -246,12 +260,12 @@ def _check_unique_names(names, unit_name="?"):
     _require(not dupes, f"{unit_name}: 节点名重复 {dupes[:5]}（动画会绑错节点）")
 
 
-def _primitive_key(blobs, shiny):
+def _primitive_key(blobs, shiny, material):
     """几何字节的摘要键：碰撞概率 2^-128，比把几十 KB 字节串直接当 dict key 省内存。"""
     h = hashlib.blake2b(digest_size=16)
     for blob in blobs:
         h.update(blob)
-    return h.digest() + bytes([1 if shiny else 0])
+    return h.digest() + bytes([1 if shiny else 0]) + struct.pack("<H", material)
 
 
 def build_glb(unit) -> bytes:
@@ -283,6 +297,55 @@ def build_glb(unit) -> bytes:
         accessors.append(a)
         return len(accessors) - 1
 
+    # ---- P1：贴图与按 (shiny, texture, wrap) 派生的材质 ----
+    # 无贴图单位完全不产生 images/samplers/textures/额外材质 → 旧产物字节不变。
+    base_materials = [
+        {   # 0：哑光（橡胶、涂装、织物）
+            "name": "matte",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1, 1, 1, 1],
+                "metallicFactor": 0.0, "roughnessFactor": 0.92,
+            },
+        },
+        {   # 1：金属/玻璃（高光部件）
+            "name": "shiny",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1, 1, 1, 1],
+                "metallicFactor": 0.55, "roughnessFactor": 0.28,
+            },
+        },
+    ]
+    extra_materials = []
+    gl_images, gl_samplers, gl_textures = [], [], []
+    material_index = {}     # (texture, wrap, shiny) -> material index
+
+    def material_for(shiny, tex_name, wrap):
+        if tex_name is None:
+            return 1 if shiny else 0
+        key = (tex_name, wrap, shiny)
+        if key in material_index:
+            return material_index[key]
+        t = texture.get(tex_name)
+        img_view = add_view(t.png_bytes())
+        gl_images.append({"bufferView": img_view, "mimeType": "image/png"})
+        wrap_mode = 33071 if wrap == "clamp" else 10497     # CLAMP_TO_EDGE / REPEAT
+        gl_samplers.append({"magFilter": 9729, "minFilter": 9987,
+                            "wrapS": wrap_mode, "wrapT": wrap_mode})
+        gl_textures.append({"sampler": len(gl_samplers) - 1,
+                            "source": len(gl_images) - 1})
+        extra_materials.append({
+            "name": f"{tex_name}{'_shiny' if shiny else ''}",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1, 1, 1, 1],
+                "baseColorTexture": {"index": len(gl_textures) - 1},
+                "metallicFactor": 0.55 if shiny else 0.0,
+                "roughnessFactor": 0.28 if shiny else 0.92,
+            },
+        })
+        idx = len(base_materials) + len(extra_materials) - 1
+        material_index[key] = idx
+        return idx
+
     # ---- mesh：静态零件已烘焙到最近可动祖先；每 (节点, 材质) 一个 primitive；
     #      同几何（如轮子）primitive 共享 accessors ----
     baked = _bake_parts(unit)
@@ -291,10 +354,13 @@ def build_glb(unit) -> bytes:
     def emit_primitive(entries):
         """entries: [(mesh, color, shiny, xf)] → glTF primitive（accessor 级共享）。
 
-        缓存键是全部属性字节的 blake2b 摘要：同形不同色/UV/法线的几何不会错误共享。
+        缓存键是全部属性字节的 blake2b 摘要 + 材质：同形不同色/UV/法线/贴图的几何不会错误共享。
         属性字节只 pack 一次，miss 时直接复用（旧实现 miss 分支又 pack 一遍）。
         """
         shiny = entries[0][2]
+        tex_name = entries[0][0].texture
+        wrap = entries[0][0].uv_wrap
+        material = material_for(shiny, tex_name, wrap)
         pos, nrm, uv, col, idx = _build_geom([(m, c, xf) for m, c, _s, xf in entries])
         blobs = (
             struct.pack(f"<{len(pos) * 3}f", *[c for p in pos for c in p]),
@@ -303,7 +369,7 @@ def build_glb(unit) -> bytes:
             struct.pack(f"<{len(col) * 3}f", *[c for rgb in col for c in rgb]),
             struct.pack(f"<{len(idx)}H", *idx),
         )
-        key = _primitive_key(blobs, shiny)
+        key = _primitive_key(blobs, shiny, material)
         if key in prim_cache:
             return prim_cache[key]
         pmin = [min(p[i] for p in pos) for i in range(3)]
@@ -321,7 +387,7 @@ def build_glb(unit) -> bytes:
         prim = {
             "attributes": {"POSITION": a_pos, "NORMAL": a_nrm,
                            "TEXCOORD_0": a_uv, "COLOR_0": a_col},
-            "indices": a_idx, "material": 1 if shiny else 0, "mode": MODE_TRIANGLES,
+            "indices": a_idx, "material": material, "mode": MODE_TRIANGLES,
         }
         prim_cache[key] = prim
         return prim
@@ -332,8 +398,20 @@ def build_glb(unit) -> bytes:
         if not entries:
             continue
         prims = []
+        groups = []     # [(shiny, texture, wrap)] 决定 primitive 顺序与材质
         for shiny in (False, True):
-            grp = [e for e in entries if e[2] == shiny]
+            keys = []
+            for e in entries:
+                if e[2] != shiny:
+                    continue
+                k = (e[0].texture, e[0].uv_wrap)
+                if k not in keys:
+                    keys.append(k)
+            for k in keys:
+                groups.append((shiny, k[0], k[1]))
+        for shiny, tex_name, wrap in groups:
+            grp = [e for e in entries
+                   if e[2] == shiny and e[0].texture == tex_name and e[0].uv_wrap == wrap]
             if grp:
                 prims.append(emit_primitive(grp))
         if prims:
@@ -456,27 +534,17 @@ def build_glb(unit) -> bytes:
         "scenes": [{"name": "Scene", "nodes": [0]}],
         "nodes": gl_nodes,
         "meshes": gl_meshes,
-        "materials": [
-            {   # 0：哑光（橡胶、涂装、织物）
-                "name": "matte",
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [1, 1, 1, 1],
-                    "metallicFactor": 0.0, "roughnessFactor": 0.92,
-                },
-            },
-            {   # 1：金属/玻璃（高光部件）
-                "name": "shiny",
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [1, 1, 1, 1],
-                    "metallicFactor": 0.55, "roughnessFactor": 0.28,
-                },
-            },
-        ],
+        "materials": base_materials + extra_materials,
         "buffers": [{"name": "data", "byteLength": len(bin_data)}],
         "bufferViews": views,
         "accessors": accessors,
         "animations": gl_anims,
     }
+    # 只有真正用到贴图的单位才写这三组数组：无贴图产物的 JSON 与重构前完全一致
+    if gl_images:
+        root["images"] = gl_images
+        root["samplers"] = gl_samplers
+        root["textures"] = gl_textures
 
     json_bytes = json.dumps(root, separators=(",", ":")).encode()
     json_bytes += b" " * (-len(json_bytes) % 4)
@@ -558,6 +626,33 @@ def verify_glb(glb: bytes, expect_anims: int = 1) -> None:
             attrs = p["attributes"]
             _require("NORMAL" in attrs, f"primitive 缺 NORMAL（{m.get('name')}）")
             _require("TEXCOORD_0" in attrs, f"primitive 缺 TEXCOORD_0（{m.get('name')}）")
+
+    # P1：贴图链路校验（images → samplers/textures → material.baseColorTexture → primitive）
+    images = root.get("images", [])
+    for i, img in enumerate(images):
+        _require("bufferView" in img and img["bufferView"] < len(root["bufferViews"]),
+                 f"image[{i}] bufferView 越界")
+        bv = root["bufferViews"][img["bufferView"]]
+        _require(bv["byteOffset"] + bv["byteLength"] <= len(bin_chunk),
+                 f"image[{i}] 数据越界")
+        _require(img.get("mimeType") in (None, "image/png", "image/jpeg"),
+                 f"image[{i}] mimeType 非法：{img.get('mimeType')}")
+    textures = root.get("textures", [])
+    for i, tex in enumerate(textures):
+        _require(0 <= tex.get("source", -1) < len(images), f"texture[{i}] source 越界")
+        if "sampler" in tex:
+            _require(0 <= tex["sampler"] < len(root.get("samplers", [])),
+                     f"texture[{i}] sampler 越界")
+    for i, mat in enumerate(root.get("materials", [])):
+        bct = mat.get("pbrMetallicRoughness", {}).get("baseColorTexture")
+        if bct is not None:
+            _require(0 <= bct.get("index", -1) < len(textures),
+                     f"material[{i}] baseColorTexture 越界")
+    meshes = root.get("meshes", [])
+    for m in meshes:
+        for p in m["primitives"]:
+            _require(0 <= p.get("material", 0) < len(root.get("materials", [])),
+                     f"primitive 材质越界（{m.get('name')}）")
 
     anims = root.get("animations", [])
     for a in anims:
