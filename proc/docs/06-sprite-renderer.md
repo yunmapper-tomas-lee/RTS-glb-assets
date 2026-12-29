@@ -2,7 +2,7 @@
 
 渲染器是一个**纯 CPU 的斜轴（2.5D）painter**：把每个面投影成 2D 多边形，按深度从远到近填充，得到 RA2 那种"等轴测斜视角"的 sprite。它不追求物理正确，追求**稳定、可重复、边缘干净**（RTS 精灵图需要大量方向帧，任何抖动/黑边都会在游戏里被放大）。
 
-`render.py` 共 288 行：投影/光照/painter/超采样/RGB bleed/共享视窗/拼板。两个入口约定：
+`render.py` 共 512 行：投影/光照/painter/超采样/RGB bleed/共享视窗/拼板。两个入口约定：
 
 - 方向数只接受 **`DIR_CHOICES = (4, 8, 16, 32, 64)`**（`render.validate_dirs`，非法值 `raise RenderError`）。
 - 渲染失败（无可见面 / 方向数非法）统一 `raise RenderError`，不是 `assert`。
@@ -196,26 +196,31 @@ out.putalpha(a_s)                             # 再合成
 
 ---
 
-## 5.5 P1：带贴图的面（逐像素采样）
+## 5.5 P1.5：带贴图的面（z-buffer + 双线性/mipmap + 描边）
 
-P1 起，`Mesh.texture != None` 的面不再用 PIL 多边形填充，改走 `render._draw_textured`（numpy）：
+`Mesh.texture != None` 的面不再用 PIL 多边形填充，改走 `render._draw_textured`（numpy）：
 
 ```
-world_parts（含 mesh） → _mesh_faces 计算逐顶点 UV（模型空间，未旋转）
-                      → 按面心深度排序（painter）
-                      → _raster_poly：凸多边形边函数掩码 + 仿射 UV 采样贴图 × 面级光照
+world_parts（含 mesh） → _mesh_faces 计算逐顶点 UV/深度（UV 用模型空间，未旋转）
+                      → _draw_textured（SS_TEXTURED=2）
+                          ├─ 凸多边形边函数掩码
+                          ├─ 仿射 UV + 仿射深度（由 3 个顶点解出）
+                          ├─ z-buffer（逐像素，越大越近）
+                          ├─ mip 级别按屏幕 texel 密度选 → 双线性采样
+                          └─ 面描边（边界像素，过深度测试，颜色 = 贴图均值×光照×0.58）
                       → 与旧路径共用 _bleed_rgb + RGB/alpha 分离缩放
 ```
 
 要点：
 
 - **UV 用未旋转的模型空间顶点**（`_collect_from_parts` 把旋转前坐标传给 `_mesh_faces`），否则纹理随朝向滑动；
-- UV 在模型空间是仿射的（三平面/贴花都是），所以按面用 3 个顶点解 `u=a·x+b·y+c`，对包围盒整块向量化求值——比逐三角形快约 2.5×（grizzly 512 tile：9.8s → 4.1s，含 bleed/缩放）；
-- **无贴图路径完全不变**：59 个正式单位的 sprite 仍走 PIL 多边形（像素与重构前逐位一致，有测试兜底）；
-- 带贴图路径目前**没有 z-buffer**（仍按 painter 面顺序覆盖）、**最近邻采样**（无 mipmap）；这是 P1 的已知边界，P1.5 再补；
-- 描边（edge）在贴图路径省略，靠贴图细节与光照代替。
+- UV/深度在屏幕空间是仿射的，所以按面用 3 个顶点解 `u=a·x+b·y+c` / `z=a·x+b·y+c`，对包围盒整块向量化求值；
+- **z-buffer 只在贴图路径**：顶点色 painter 保持原样（逐字节/逐像素与重构前一致，有测试兜底）；
+- **mipmap**：`_tex_mips` 用 2×2 盒式平均生成金字塔（缓存），按 `max(|du/dx|·tw, …)` 选级；放大时 level 0 + 双线性；
+- **描边**：`inside & ~erode(inside)`，`TEXTURED_EDGES` 可关；颜色用贴图平均色 × 光照 × 0.58，和旧 painter 的 edge 风格一致；
+- 实测：grizzly 512px tile 约 **3.7 s**（P1 最近邻版 2.8–4 s，几乎持平；比 SS=3 的逐像素方案省 ~2×）。
 
-实际效果对照：`python tools/demo_textured.py` → `generated/demo_textured/{compare_yaw0,compare_4dir}.png`（plain 顶点色 vs 迷彩/编号贴图）。
+实际效果对照：`python tools/demo_textured.py` → `generated/demo_textured/{compare_yaw0,compare_decal_zoom,compare_4dir}.png`（plain 顶点色 vs 迷彩/编号贴图）。
 
 ---
 
@@ -270,15 +275,15 @@ tiles = [_draw(fs, lock, cell) for fs in collected]
 
 | 局限 | 症状 | 应对 |
 |---|---|---|
-| 无 z-buffer（painter） | 穿插面绘制顺序错误；P1 贴图路径同样没有逐像素深度 | 避免深度交叉；拆小面片（§3）；P1.5 可加 depth buffer |
-| 贴图最近邻、无 mipmap | 远处/斜视角纹理闪烁 | 当前 demo 尺寸不明显；P1.5 做双线性 + mipmap |
-| 贴图路径省略描边 | 轮廓不如顶点色路径"硬" | 需要时用 texture 里画深色边缘，或 P1.5 在光栅后加 edge pass |
+| 顶点色路径无 z-buffer（painter） | 穿插面绘制顺序错误（只影响 59 个顶点色单位；贴图路径已有 z-buffer） | 避免深度交叉；拆小面片（§3）；如需要可把 z-buffer 回灌到 painter（会改变旧 sprite 像素） |
+| 贴图无各向异性过滤 | 极端斜视角轻微模糊/闪烁 | mip 是 2×2 盒式平均；需要时换 LANCZOS 生成 mip 或加各向异性 |
+| 无透明/半透明材质 | 玻璃、火焰、栅栏只能用不透明近似 | 材质系统扩展（alpha blend/depth sort 策略） |
 | 逐面平直着色 | 曲面有可见棱（球、loft） | 提高段数；或接受 RA2 硬朗风格 |
 | 无阴影/无环境光遮蔽 | 底部没有"贴地"感 | `edge` 描边 + 引擎侧画阴影（本项目刻意移除阴影管线） |
 | 无透视 | 近大远小不存在 | 设计如此（等轴测） |
 | 依赖 numpy | 无 numpy 时渲染直接失败（贴图路径也依赖它） | 装 numpy 或改写 bleed/光栅 |
 | 只支持绕 y 旋转的相机 | 不能出俯视图/仰视图 | 改 `CAM`（但 `EY` 推导依赖 up=+y 与 45° 对称，需同步改） |
-| `_bleed_rgb` 仍是主要开销 | 单 tile 约 0.6 s；顶点色路径 32 向整单位约 22–25 s，贴图路径单 tile 约 4 s | 减 `cell`/减 `SS`、只渲关键方向；P1.5 再做增量/并行 |
+| `_bleed_rgb` 仍是主要开销 | 单 tile 约 0.6 s；顶点色路径 32 向整单位约 22–25 s，贴图路径单 tile 约 3.7 s（SS=2） | 减 `cell`/减 `SS`、只渲关键方向；P1.6 再做增量/并行 |
 | 开壳/偏心多体的朝外校准 | 缺面或整片翻向内侧 | 共享面内核的已知局限（03 篇 §3.2）；拆件/避免 `arc` 壳 |
 
 ---

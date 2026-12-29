@@ -32,7 +32,7 @@
 - `geom.textured(mesh, "camo")` 给 mesh 挂程序化贴图；`uv_mode="triplanar"`（平铺）或 `"decal"`（0..1 贴花）。
 - `glb.py` 把 PNG 内嵌为 images/textures/samplers，按 (shiny, texture, wrap) 派生材质与 primitive；
   无贴图单位不写这些数组（产物字节与重构前一致）。
-- `render.py` 对带贴图面走 numpy 逐像素采样（`_draw_textured`），无贴图面仍走原 painter。
+- `render.py` 对带贴图面走 numpy 光栅（`_draw_textured`：z-buffer + 双线性/mipmap + 描边），无贴图面仍走原 painter。
 - 演示：`python tools/demo_textured.py` → `generated/demo_textured/`。
 
 ## 校验与测试

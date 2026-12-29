@@ -104,5 +104,52 @@ class TexturedRender(unittest.TestCase):
         self.assertGreater(int(diff.sum()), 200)
 
 
+class DepthBuffer(unittest.TestCase):
+    def test_zbuffer_keeps_near_face_even_if_drawn_first(self):
+        """P1.5 回归：近面先画、远面后画，结果仍必须是近面（painter 会画错）。"""
+        from proc import render
+        size = 32
+        rgb = np.zeros((size, size, 3), np.float32)
+        alpha = np.zeros((size, size), np.float32)
+        zbuf = np.full((size, size), -1e9, np.float32)
+        px = np.array([[4.0, 4.0], [28.0, 4.0], [28.0, 28.0], [4.0, 28.0]], np.float32)
+        # 近面：z=2；远面：z=1；近面先画（f[0] 排序会让它先画，模拟最坏情况）
+        render._raster_poly(rgb, alpha, zbuf, px, (2.0, 2.0, 2.0, 2.0),
+                            fill_rgb=(200, 10, 10))
+        render._raster_poly(rgb, alpha, zbuf, px, (1.0, 1.0, 1.0, 1.0),
+                            fill_rgb=(10, 10, 200))
+        center = rgb[16, 16].astype(int).tolist()
+        self.assertEqual(center, [200, 10, 10])
+
+    def test_zbuffer_allows_nearer_face_to_overdraw(self):
+        from proc import render
+        size = 32
+        rgb = np.zeros((size, size, 3), np.float32)
+        alpha = np.zeros((size, size), np.float32)
+        zbuf = np.full((size, size), -1e9, np.float32)
+        px = np.array([[4.0, 4.0], [28.0, 4.0], [28.0, 28.0], [4.0, 28.0]], np.float32)
+        render._raster_poly(rgb, alpha, zbuf, px, (1.0, 1.0, 1.0, 1.0),
+                            fill_rgb=(10, 10, 200))
+        render._raster_poly(rgb, alpha, zbuf, px, (3.0, 3.0, 3.0, 3.0),
+                            fill_rgb=(200, 10, 10))
+        self.assertEqual(rgb[16, 16].astype(int).tolist(), [200, 10, 10])
+
+
+class TextureSampling(unittest.TestCase):
+    def test_bilinear_and_mip_chain(self):
+        from proc import render
+        mips = render._tex_mips("camo")
+        self.assertGreaterEqual(len(mips), 3)
+        h, w = mips[0].shape[:2]
+        u = np.full((4, 4), 0.5, np.float32)
+        v = np.full((4, 4), 0.5, np.float32)
+        col = render._sample_bilinear(mips, u, v, "repeat", 0)
+        self.assertEqual(col.shape, (4, 4, 3))
+        self.assertTrue(np.all(col >= 0) and np.all(col <= 255))
+        # mip 级别越大分辨率越低
+        self.assertLess(mips[-1].shape[0], mips[0].shape[0])
+        self.assertGreater(h * w, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
