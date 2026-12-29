@@ -16,7 +16,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw
 
-from . import geom, texture
+from . import geom, texture, skinning
 from .model import (anim_duration, mat_apply, mat_identity, mat_inv, mat_mul, mat_trs,
                     node_globals, sample_anim)
 
@@ -60,12 +60,12 @@ def validate_dirs(dirs):
     return dirs
 
 
-def _world_parts(unit, pose):
-    """[(rgb, [世界顶点], faces, shiny, mesh)]——一帧只遍历一次节点树。
+def _world_parts(unit, pose, skinning_mode="lbs"):
+    """[(rgb, [世界顶点], faces, shiny, mesh, uv_verts)]——一帧只遍历一次节点树。
 
-    带 mesh 是为了让 P1 贴图面知道 texture/uv_mode；无贴图时下游完全忽略它。
-    P3：`mesh.weights` 非空时做 CPU 蒙皮（当前姿势骨骼矩阵 × 绑定姿势逆），
-    顶点已在场景根空间（与 glTF 蒙皮语义一致，节点必须身份 TRS）。
+    P1：带 mesh 便于贴图面知道 texture/uv_mode。
+    P3：`mesh.weights` 非空时做 CPU 蒙皮（LBS 或 DQS），顶点回到场景根空间；
+        `uv_verts` 是**绑定姿势**的世界坐标，贴图 UV 用它算，形变时纹理不滑动。
     """
     out = []
     bind = node_globals(unit.root)          # 绑定姿势（静态 TRS）
@@ -75,7 +75,7 @@ def _world_parts(unit, pose):
     def _skin_mats(joints):
         mats = skin_cache.get(joints)
         if mats is None:
-            mats = [mat_mul(cur[j], mat_inv(bind[j])) for j in joints]
+            mats = skinning.skin_matrices(bind, cur, joints)
             skin_cache[joints] = mats
         return mats
 
@@ -86,21 +86,15 @@ def _world_parts(unit, pose):
             pos, rot, sc = node.pos, node.rot, node.scale
         m = mat_mul(parent_m, mat_trs(pos, rot, sc))
         for mesh, color, shiny in node.parts:
+            uv_verts = None
             if mesh.weights is not None:
                 mats = _skin_mats(mesh.joints)
-                idx = {name: i for i, name in enumerate(mesh.joints)}
-                verts = []
-                for i, v in enumerate(mesh.verts):
-                    acc = [0.0, 0.0, 0.0]
-                    for name, w in mesh.weights[i].items():
-                        p = mat_apply(mats[idx[name]], v)
-                        acc[0] += w * p[0]
-                        acc[1] += w * p[1]
-                        acc[2] += w * p[2]
-                    verts.append((acc[0], acc[1], acc[2]))
+                verts = skinning.skin_mesh(mesh, mats, skinning_mode)
+                # 贴图 UV 锚在绑定姿势（未蒙皮）的世界坐标上
+                uv_verts = [mat_apply(bind[node.name], v) for v in mesh.verts]
             else:
                 verts = [mat_apply(m, v) for v in mesh.verts]
-            out.append((color, verts, mesh.faces, shiny, mesh))
+            out.append((color, verts, mesh.faces, shiny, mesh, uv_verts))
         for c in node.children:
             rec(c, m)
 
@@ -183,16 +177,16 @@ def _collect_from_parts(parts, yaw_deg):
         return (x * cth + z * sth, y, -x * sth + z * cth)
 
     all_faces = []
-    for color, verts, faces, sh, mesh in parts:
+    for color, verts, faces, sh, mesh, uv_verts in parts:
         rv = [yaw_v(v) for v in verts]
         all_faces.extend(_mesh_faces(color, rv, faces, shiny=sh,
-                                     mesh=mesh, uv_verts=verts))
+                                     mesh=mesh, uv_verts=uv_verts))
     return all_faces
 
 
-def _collect(unit, yaw_deg, pose):
+def _collect(unit, yaw_deg, pose, skinning_mode="lbs"):
     """返回可见面 all_faces（快捷入口；render_dirs 请复用 _collect_from_parts 的缓存）。"""
-    all_faces = _collect_from_parts(_world_parts(unit, pose), yaw_deg)
+    all_faces = _collect_from_parts(_world_parts(unit, pose, skinning_mode), yaw_deg)
     if not all_faces:
         raise RenderError("无可见面（检查背面剔除与朝外校准）")
     return all_faces
@@ -478,23 +472,66 @@ def _raster_poly(rgb, alpha, zbuf, px, depths, *, uvs=None, wrap="repeat", mips=
             sub[edge_mask] = np.asarray(edge_rgb, np.float32)
 
 
-def render_unit(unit, yaw_deg=0.0, anim_name=None, t=0.0, cell=512, pad=0.06, lock=None):
+def render_unit(unit, yaw_deg=0.0, anim_name=None, t=0.0, cell=512, pad=0.06, lock=None,
+                skinning_mode="lbs"):
     pose = sample_anim(unit, anim_name, t) if anim_name else None
-    parts = _world_parts(unit, pose)
+    parts = _world_parts(unit, pose, skinning_mode)
     all_faces = _collect_from_parts(parts, yaw_deg)
     if not all_faces:
         raise RenderError("无可见面（检查背面剔除与朝外校准）")
     return _draw(all_faces, lock or _lock_of(all_faces, cell, pad), cell)
 
 
-def anim_strip(unit, anim_name, frames=6, yaw_deg=45.0, cell=384, pad=0.08, gap=6):
+# ---- 多进程出图（P3.5）：每个 worker 持有一份 unit/pose，按方向或时间切片并行 ----
+_MP = {}
+
+
+def _mp_init(unit, pose, skinning_mode):
+    _MP["unit"], _MP["pose"], _MP["mode"] = unit, pose, skinning_mode
+
+
+def _mp_draw(task):
+    yaw, lock, cell = task
+    parts = _world_parts(_MP["unit"], _MP["pose"], _MP["mode"])
+    faces = _collect_from_parts(parts, yaw)
+    return _draw(faces, lock, cell).tobytes()
+
+
+def _mp_init_anim(unit, anim_name, yaw, skinning_mode):
+    _MP.update(unit=unit, anim=anim_name, yaw=yaw, mode=skinning_mode)
+
+
+def _mp_draw_anim(task):
+    t, lock, cell = task
+    pose = sample_anim(_MP["unit"], _MP["anim"], t)
+    faces = _collect_from_parts(_world_parts(_MP["unit"], pose, _MP["mode"]), _MP["yaw"])
+    return _draw(faces, lock, cell).tobytes()
+
+
+def _parallel_map(tasks, initializer, initargs, worker, jobs, cell):
+    from concurrent.futures import ProcessPoolExecutor
+    chunk = max(1, len(tasks) // (jobs * 2))
+    with ProcessPoolExecutor(max_workers=jobs, initializer=initializer,
+                             initargs=initargs) as ex:
+        blobs = list(ex.map(worker, tasks, chunksize=chunk))
+    return [Image.frombytes("RGBA", (cell, cell), b) for b in blobs]
+
+
+def anim_strip(unit, anim_name, frames=6, yaw_deg=45.0, cell=384, pad=0.08, gap=6,
+               skinning_mode="lbs", jobs=1):
     """某段动画的等间隔序列帧（所有帧共用由整段包围盒求出的视窗锁定）。"""
     dur = anim_duration(unit.animations[anim_name])
     ts = [dur * i / (frames - 1) for i in range(frames)]
-    collected = [_collect(unit, yaw_deg, sample_anim(unit, anim_name, t)) for t in ts]
+    collected = [_collect(unit, yaw_deg, sample_anim(unit, anim_name, t), skinning_mode)
+                 for t in ts]
     union = [f for fs in collected for f in fs]
     lock = _lock_of(union, cell, pad)
-    tiles = [_draw(fs, lock, cell) for fs in collected]
+    if jobs and jobs > 1:
+        tiles = _parallel_map([(t, lock, cell) for t in ts], _mp_init_anim,
+                              (unit, anim_name, yaw_deg, skinning_mode),
+                              _mp_draw_anim, jobs, cell)
+    else:
+        tiles = [_draw(fs, lock, cell) for fs in collected]
     sheet = Image.new("RGBA", (frames * cell + (frames + 1) * gap, cell + 2 * gap), (0, 0, 0, 0))
     for i, tile in enumerate(tiles):
         sheet.paste(tile, (gap + i * (cell + gap), gap))
@@ -514,25 +551,33 @@ def sheet_of(tiles, cols=4, gap=8):
     return sheet
 
 
-def render_dirs(unit, dirs=32, anim_name=None, t=0.0, cell=512, pad=0.06):
+def render_dirs(unit, dirs=32, anim_name=None, t=0.0, cell=512, pad=0.06,
+                skinning_mode="lbs", jobs=1):
     """返回 dirs 个水平朝向的 tile 列表（步长 360/dirs，yaw=0 为模型前方）。
 
     两阶段：① 一次求出所有方向的可见面与并集视窗；② 共用同一 lock 逐方向绘制。
     这样 32→16→8 不只是抽帧同源，换向时模型缩放也不会"呼吸"。
+    `jobs>1` 时用进程池并行绘制各方向（结果与 jobs=1 逐字节一致）。
     """
     validate_dirs(dirs)
     pose = sample_anim(unit, anim_name, t) if anim_name else None
-    parts = _world_parts(unit, pose)          # 世界坐标只算一次（32 方向复用）
+    parts = _world_parts(unit, pose, skinning_mode)   # 世界坐标只算一次（32 方向复用）
     step = 360.0 / dirs
     collected = [_collect_from_parts(parts, k * step) for k in range(dirs)]
     union = [f for fs in collected for f in fs]
     if not union:
         raise RenderError("无可见面（检查背面剔除与朝外校准）")
     lock = _lock_of(union, cell, pad)
+    if jobs and jobs > 1:
+        tasks = [(k * step, lock, cell) for k in range(dirs)]
+        return _parallel_map(tasks, _mp_init, (unit, pose, skinning_mode),
+                             _mp_draw, jobs, cell)
     return [_draw(fs, lock, cell) for fs in collected]
 
 
-def render_sheet(unit, cell=512, anim_name=None, t=0.0, dirs=8, cols=None, gap=8):
+def render_sheet(unit, cell=512, anim_name=None, t=0.0, dirs=8, cols=None, gap=8,
+                 skinning_mode="lbs", jobs=1):
     """dirs 个水平朝向的 sprite 拼板（4/8/16/32/64 向）。"""
-    tiles = render_dirs(unit, dirs=dirs, anim_name=anim_name, t=t, cell=cell)
+    tiles = render_dirs(unit, dirs=dirs, anim_name=anim_name, t=t, cell=cell,
+                        skinning_mode=skinning_mode, jobs=jobs)
     return sheet_of(tiles, cols=cols if cols is not None else (4 if dirs <= 8 else 8), gap=gap)

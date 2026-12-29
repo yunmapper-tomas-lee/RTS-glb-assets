@@ -76,8 +76,7 @@ def _wave_anim(amp0=8.0, amp_step=5.0):
     return spec
 
 
-def build_demo_tentacle_skinned():
-    """连续蒙皮：一根管 + 5 根骨骼 + 逐顶点权重。"""
+def _build_tentacle(name, anim, texture=None):
     root = Node("hull")
     base = Node("base_static", pos=(-0.22, 0.42, 0.0))
     base.part(geom.box((0.42, 0.8, 0.5)), DARK)
@@ -87,10 +86,32 @@ def build_demo_tentacle_skinned():
     mesh = geom.transformed(geom.loft(_tube_sections(), segments=N_SEG,
                                       ring=None), (0.0, BASE_Y, 0.0))
     weights = _tube_weights(mesh)
-    root.part(geom.skinned(mesh, BONES, weights), OLIVE)
+    mesh = geom.skinned(mesh, BONES, weights)
+    if texture is not None:
+        mesh = geom.textured(mesh, texture)
+    root.part(mesh, OLIVE if texture is None else (255, 255, 255))
 
-    anims = {"Idle": _wave_anim(), "Walk": {}, "Fire": {}}
-    return finalize("ra2_demo_tentacle_skinned", root, anims)
+    anims = {"Idle": anim, "Walk": {}, "Fire": {}}
+    return finalize(name, root, anims)
+
+
+def build_demo_tentacle_skinned():
+    """连续蒙皮：一根管 + 5 根骨骼 + 逐顶点权重。"""
+    return _build_tentacle("ra2_demo_tentacle_skinned", _wave_anim())
+
+
+def build_demo_tentacle_textured():
+    """蒙皮 + 贴图联合：同一根蒙皮管贴程序化迷彩。"""
+    return _build_tentacle("ra2_demo_tentacle_textured", _wave_anim(), texture="camo")
+
+
+def build_demo_tentacle_bend(textured=False):
+    """大角度弯折（单关节 120°）：LBS 会"糖纸"塌陷，DQS 保持体积。"""
+    anim = {name: {"rz": [(0.0, 0), (1.0, 120 if i == 0 else 0), (2.0, 0)]}
+            for i, name in enumerate(BONES[1:])}
+    return _build_tentacle("ra2_demo_tentacle_bend_textured" if textured
+                           else "ra2_demo_tentacle_bend",
+                           anim, texture="camo" if textured else None)
 
 
 def build_demo_tentacle_rigid():
@@ -118,4 +139,7 @@ def build_demo_tentacle_rigid():
 DEMO_BUILDERS = {
     "ra2_demo_tentacle_skinned": build_demo_tentacle_skinned,
     "ra2_demo_tentacle_rigid": build_demo_tentacle_rigid,
+    "ra2_demo_tentacle_textured": build_demo_tentacle_textured,
+    "ra2_demo_tentacle_bend": build_demo_tentacle_bend,
+    "ra2_demo_tentacle_bend_textured": lambda: build_demo_tentacle_bend(textured=True),
 }

@@ -372,3 +372,11 @@ unit = finalize("...", root, anims)       # 与普通单位同一套流程
 6. 变体**不注册进 `RA2_BUILDERS`**：59 个正式单位、golden、文档快照完全不变；`tests/test_skinned_units.py` 同时断言 59 注册表与 GI/狗原始 golden 哈希。
 
 实测：GI 变体 4 joints（2 腿 × 髋/膝）、狗 8 joints；两者 Khronos **0 error / 0 warning**；sprite 端与刚性躯干共用同一条管线（Walk 中间帧对比见 `generated/skinned_units/compare_*.png`）。
+
+### 7.2 P3.5 质量项
+
+- **DQS（对偶四元数蒙皮）**：`render_unit(..., skinning_mode="dqs")`。把每根骨骼的 skin 矩阵转成 (q, d)，按权重混合并归一化，再做刚体变换；相对 LBS 可显著减少大角度关节的体积塌陷。GLB 仍只写 LBS 权重（glTF 没有 DQS 表达）。
+- **脚部 IK**：`proc/ik.py` 的 `solve_two_bone` 在 y-z 平面解析求解（当前骨架绕 x 旋转）；`bake_foot_ik` 对 Walk/Idle 采样并用“地面 + 抬脚曲线”作目标，重写 hip/knee 的 `rx` 通道。GI/狗变体默认开启，脚底保持在 -0.02m 以上。
+- **蒙皮 + 贴图**：`geom.textured(geom.skinned(...), "camo")`；sprite 端 UV 用**绑定姿势**坐标（`_world_parts` 额外返回 `uv_verts`），所以形变时贴图不会滑动。
+- **性能**：`proc/skinning.py` 向量化（numpy）；`render_dirs/anim_strip` 支持 `jobs=N` 多进程，输出与单进程逐字节一致；CLI 加 `--jobs`。
+- 对照产物：`python tools/demo_p35.py` → `generated/p35/{compare_dqs,compare_dqs_texture,textured_skinned}.png`。

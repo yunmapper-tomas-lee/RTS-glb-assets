@@ -328,6 +328,8 @@ gn["skin"] = skin_index
 
 实测 `ra2_demo_tentacle_skinned`：1 个 skin / 5 joints；`JOINTS_0+WEIGHTS_0` 与普通属性并存，Khronos validator **0 error / 0 warning**。
 
+> P3.5 的 DQS 只用于 sprite 渲染端（`skinning_mode="dqs"`）；glTF 只能表达 LBS，所以 GLB 里始终是 `WEIGHTS_0` 的线性混合语义。要导出 DQS 质量需要在引擎侧自行实现（或把 DQS 结果预烘焙成顶点动画，代价很大）。
+
 ---
 
 ## 7. `verify_glb` 的校验清单（改导出器后必须全绿）

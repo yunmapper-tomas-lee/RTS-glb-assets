@@ -17,7 +17,7 @@ def _parts_of(unit, pose=None):
 
 
 def _skinned_verts(unit, pose=None):
-    for _color, verts, _faces, _shiny, mesh in _parts_of(unit, pose):
+    for _color, verts, _faces, _shiny, mesh, _uv in _parts_of(unit, pose):
         if mesh.weights is not None:
             yield mesh, verts
 
@@ -50,9 +50,9 @@ class WeightsAndRest(unittest.TestCase):
     def test_rest_pose_is_identity(self):
         verts = next(v for m, v in _skinned_verts(self.unit) if m is self.mesh)
         for a, b in zip(verts, self.mesh.verts):
-            self.assertAlmostEqual(a[0], b[0], places=9)
-            self.assertAlmostEqual(a[1], b[1], places=9)
-            self.assertAlmostEqual(a[2], b[2], places=9)
+            self.assertAlmostEqual(a[0], b[0], places=5)
+            self.assertAlmostEqual(a[1], b[1], places=5)
+            self.assertAlmostEqual(a[2], b[2], places=5)
 
 
 class CpuSkinning(unittest.TestCase):

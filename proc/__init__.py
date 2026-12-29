@@ -45,6 +45,13 @@
 - 落地：`proc/skinned_units.py` 在 GI/狗 上做"刚性躯干 + 蒙皮腿"变体（不注册进 59 单位）；
   `python tools/demo_skinned_units.py` → `generated/skinned_units/`。
 
+## 蒙皮质量（P3.5）
+- `proc/skinning.py`：向量化 LBS / DQS；sprite 可 `skinning_mode="dqs"`（GLB 仍只导出 LBS）。
+- `proc/ik.py`：两骨骼解析 IK + 脚部贴地烘焙（GI/狗变体默认开启）。
+- 蒙皮 UV 锚在绑定姿势（`_world_parts` 返回 `uv_verts`），贴图不随形变滑动。
+- `render_dirs/anim_strip(..., jobs=N)` 与 CLI `--jobs N` 多进程出图，结果与单进程逐字节一致。
+- 演示：`python tools/demo_p35.py` → `generated/p35/`。
+
 ## 校验与测试
 - build_glb / verify_glb 用 GLBError + _require 报错（不是 assert），python -O 不会阉割门禁。
 - 测试：python -m unittest discover -s tests -t .（或 pytest）；golden 哈希在 tests/golden/。

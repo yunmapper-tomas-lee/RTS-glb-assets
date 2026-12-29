@@ -193,8 +193,8 @@ def _skinned_legs(unit, legs, knee_suffix, colors, r0, r1):
     return joints
 
 
-def build_gi_skinned():
-    """GI 变体：躯干/头/手臂/枪刚性，双腿连续蒙皮（髋+膝）。"""
+def build_gi_skinned(ik=True):
+    """GI 变体：躯干/头/手臂/枪刚性，双腿连续蒙皮（髋+膝）；默认烘焙脚部 IK。"""
     base = RA2_BUILDERS["ra2_allies_gi"]()
     root = base.root
     legs = []
@@ -210,12 +210,18 @@ def build_gi_skinned():
     for side in ("l", "r"):
         anims["Walk"][f"leg_{side}_knee"] = {
             "rx": [(0.0, -6), (0.175, -38), (0.35, -6), (0.525, -38), (0.7, -6)]}
-    return Unit("ra2_allies_gi_skinned", root, anims,
+    unit = Unit("ra2_allies_gi_skinned", root, anims,
                 meta=base.meta, loop_anims=base.loop_anims)
+    if ik:
+        from .ik import bake_foot_ik
+        chains = [(f"leg_{s}", f"leg_{s}_knee", (0.0, 0.05, sgn * 0.095))
+                  for s, sgn in (("l", 1), ("r", -1))]
+        bake_foot_ik(unit, chains, ground_y=0.055, stride=0.10, lift=0.08)
+    return unit
 
 
-def build_dog_skinned():
-    """狗变体：身体/头/尾刚性，四条腿连续蒙皮（髋+膝）。"""
+def build_dog_skinned(ik=True):
+    """狗变体：身体/头/尾刚性，四条腿连续蒙皮（髋+膝）；默认烘焙脚部 IK。"""
     base = RA2_BUILDERS["ra2_soviet_dog"]()
     root = base.root
     legs = []
@@ -231,8 +237,15 @@ def build_dog_skinned():
     for side in ("fl", "fr", "bl", "br"):
         anims["Walk"][f"leg_{side}_knee"] = {
             "rx": [(0.0, -4), (0.175, -32), (0.35, -4), (0.525, -32), (0.7, -4)]}
-    return Unit("ra2_soviet_dog_skinned", root, anims,
+    unit = Unit("ra2_soviet_dog_skinned", root, anims,
                 meta=base.meta, loop_anims=base.loop_anims)
+    if ik:
+        from .ik import bake_foot_ik
+        chains = [(f"leg_{s}", f"leg_{s}_knee", (x, 0.04, z))
+                  for s, x, z in (("fl", 0.32, 0.14), ("fr", 0.32, -0.14),
+                                  ("bl", -0.32, 0.14), ("br", -0.32, -0.14))]
+        bake_foot_ik(unit, chains, ground_y=0.05, stride=0.10, lift=0.06)
+    return unit
 
 
 SKINNED_BUILDERS = {

@@ -39,6 +39,7 @@ class Options:
     legacy: bool = False
     verbose: bool = False
     out: str | None = None
+    jobs: int = 1          # P3.5：多进程出图（每个方向/帧一个任务）
     names: list[str] = field(default_factory=list)
 
 
@@ -47,6 +48,16 @@ def _dirs_value(raw):
         return validate_dirs(int(raw))
     except (TypeError, ValueError) as e:
         raise SystemExit(f"--dirs 非法：{e}") from None
+
+
+def _jobs_value(raw):
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"--jobs 非法：{raw!r}") from None
+    if n < 1:
+        raise SystemExit("--jobs 必须 >= 1")
+    return n
 
 
 def _parse_args(argv) -> Options:
@@ -72,6 +83,14 @@ def _parse_args(argv) -> Options:
             i += 1
         elif a == "--anim":
             opt.with_anim = True
+            i += 1
+        elif a == "--jobs":
+            if i + 1 >= len(argv):
+                raise SystemExit("--jobs 需要一个正整数")
+            opt.jobs = _jobs_value(argv[i + 1])
+            i += 2
+        elif a.startswith("--jobs="):
+            opt.jobs = _jobs_value(a.split("=", 1)[1])
             i += 1
         elif a == "--legacy":
             opt.legacy = True
@@ -134,7 +153,7 @@ def _emit(name, unit, opt: Options, out_root: Path):
     udir.mkdir(exist_ok=True)
     for old in udir.glob("dir_*.png"):
         old.unlink()
-    tiles = render_dirs(unit, dirs=opt.dirs, cell=512)
+    tiles = render_dirs(unit, dirs=opt.dirs, cell=512, jobs=opt.jobs)
     width = len(str(opt.dirs - 1))
     for k, tile in enumerate(tiles):
         tile.save(udir / f"dir_{k:0{width}d}.png")   # RGBA 透明底
@@ -152,7 +171,7 @@ def _emit(name, unit, opt: Options, out_root: Path):
         anim_dir.mkdir(parents=True, exist_ok=True)
         action = [a for a, spec in unit.animations.items() if a != "Idle" and spec] or ["Idle"]
         for anim in action:
-            strip = anim_strip(unit, anim, frames=6, yaw_deg=45.0, cell=384)
+            strip = anim_strip(unit, anim, frames=6, yaw_deg=45.0, cell=384, jobs=opt.jobs)
             strip.save(anim_dir / f"{name}_{anim}.png")
             log.info("[ANIM] %s/%s: 6 帧", name, anim)
 

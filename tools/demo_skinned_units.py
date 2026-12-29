@@ -41,10 +41,11 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     for base_name, skin_name, tag in PAIRS:
         base = RA2_BUILDERS[base_name]()
-        skin = SKINNED_BUILDERS[skin_name]()
+        skin_ik = SKINNED_BUILDERS[skin_name]()
+        skin_plain = SKINNED_BUILDERS[skin_name](ik=False)
 
-        glb = build_glb(skin)
-        verify_glb(glb, expect_anims=sum(1 for a in skin.animations.values() if a))
+        glb = build_glb(skin_ik)
+        verify_glb(glb, expect_anims=sum(1 for a in skin_ik.animations.values() if a))
         (OUT / f"{skin_name}.glb").write_bytes(glb)
         jlen = struct.unpack("<I", glb[12:16])[0]
         root = json.loads(glb[20:20 + jlen])
@@ -54,13 +55,15 @@ def main():
               f"root_skin={root['nodes'][0].get('skin')}")
 
         a = render_unit(base, yaw_deg=25, cell=CELL, anim_name="Walk", t=0.35)
-        b = render_unit(skin, yaw_deg=25, cell=CELL, anim_name="Walk", t=0.35)
-        cmp2 = Image.new("RGBA", (CELL * 2, CELL), (30, 30, 30, 255))
-        cmp2.alpha_composite(label(a, f"{tag}: original (rigid legs)"), (0, 0))
-        cmp2.alpha_composite(label(b, f"{tag}: skinned legs (hip+knee)"), (CELL, 0))
-        cmp2.save(OUT / f"compare_{tag.lower()}.png")
+        b = render_unit(skin_plain, yaw_deg=25, cell=CELL, anim_name="Walk", t=0.35)
+        c = render_unit(skin_ik, yaw_deg=25, cell=CELL, anim_name="Walk", t=0.35)
+        cmp3 = Image.new("RGBA", (CELL * 3, CELL), (30, 30, 30, 255))
+        cmp3.alpha_composite(label(a, f"{tag}: original (rigid legs)"), (0, 0))
+        cmp3.alpha_composite(label(b, f"{tag}: skinned, no IK"), (CELL, 0))
+        cmp3.alpha_composite(label(c, f"{tag}: skinned + foot IK"), (CELL * 2, 0))
+        cmp3.save(OUT / f"compare_{tag.lower()}.png")
 
-        strip = anim_strip(skin, "Walk", frames=6, yaw_deg=25, cell=320, pad=0.08)
+        strip = anim_strip(skin_ik, "Walk", frames=6, yaw_deg=25, cell=320, pad=0.08)
         strip.save(OUT / f"walk_{tag.lower()}_skinned.png")
     print("saved →", OUT)
 

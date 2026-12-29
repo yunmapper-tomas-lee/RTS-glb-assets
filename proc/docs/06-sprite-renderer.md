@@ -245,6 +245,16 @@ v'   = Σ w · M[j] · v                     # LBS，顶点已在根空间
 
 ---
 
+## 5.7 P3.5：DQS、向量化、多进程
+
+- **蒙皮模式**：`render_unit(..., skinning_mode="lbs"|"dqs")`、`anim_strip`/`render_dirs` 同参数。DQS 用对偶四元数混合（半球对齐 + 归一化），在大角度弯折时比 LBS 少"糖纸"塌陷；GLB 仍只能导出 LBS（glTF 限制），所以这是 **sprite 端可选质量项**。
+- **向量化**：`proc/skinning.py` 把 mesh→numpy 顶点/权重矩阵缓存；LBS 用 `einsum("nj,jab,nb->na")` 一次算完整 mesh，DQS 也用矩阵化四元数运算。原先逐顶点 Python 循环已删除。
+- **多进程**：`render_dirs(..., jobs=N)` / `anim_strip(..., jobs=N)` 用 `ProcessPoolExecutor`，每个 worker 通过 initializer 持有一份 unit/pose，按方向/帧分块；结果与 `jobs=1` **逐字节一致**（有测试）。CLI：`python -m proc.main --jobs 4`。
+  - 实测（grizzly）：8 方向 × 512px，jobs=1 约 14.5s → jobs=8 约 5.7s（2.5×）；16 方向 × 384px 时 jobs=4 只有约 1.2×——Windows 的 spawn 启动 + PIL 结果回传占比高，**大 tile / 多方向才值得开多进程**，小任务建议 jobs=1。
+  - 每个 worker 会重新计算一次世界坐标（避免传大列表），所以方向越多、单帧越重，收益越明显。
+
+---
+
 ## 6. 三种输出函数
 
 ### 6.1 `render_unit(unit, yaw_deg=0.0, anim_name=None, t=0.0, cell=512, pad=0.06, lock=None)`
@@ -300,8 +310,8 @@ tiles = [_draw(fs, lock, cell) for fs in collected]
 | 贴图无各向异性过滤 | 极端斜视角轻微模糊/闪烁 | mip 是 2×2 盒式平均；需要时换 LANCZOS 生成 mip 或加各向异性 |
 | 无透明/半透明材质 | 玻璃、火焰、栅栏只能用不透明近似 | 材质系统扩展（alpha blend/depth sort 策略） |
 | 逐面平直着色 | 曲面有可见棱（球、loft） | 提高段数；或接受 RA2 硬朗风格 |
-| 只有线性混合蒙皮（LBS） | 极端扭转/180° 弯折时关节处收缩（"糖纸"） | 对偶四元数蒙皮（导出与 sprite 都要改） |
-| 蒙皮是 Python 逐顶点循环 | 骨骼/顶点很多时出图变慢 | 向量化或缓存骨骼矩阵（当前 demo 规模无感） |
+| 只有线性混合蒙皮（LBS） | 极端扭转/180° 弯折时关节处收缩（"糖纸"） | sprite 端可切 `skinning_mode="dqs"`；GLB 消费者仍只能看到 LBS |
+| 蒙皮是 Python 逐顶点循环 | 骨骼/顶点很多时出图变慢 | 已改为 numpy 向量化（`proc/skinning.py`）；DQS 同样向量化 |
 | 无阴影/无环境光遮蔽 | 底部没有"贴地"感 | `edge` 描边 + 引擎侧画阴影（本项目刻意移除阴影管线） |
 | 无透视 | 近大远小不存在 | 设计如此（等轴测） |
 | 依赖 numpy | 无 numpy 时渲染直接失败（贴图路径也依赖它） | 装 numpy 或改写 bleed/光栅 |
