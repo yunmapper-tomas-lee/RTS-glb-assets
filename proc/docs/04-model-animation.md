@@ -357,3 +357,18 @@ unit = finalize("...", root, anims)       # 与普通单位同一套流程
 - **限制**：只有 LBS（无对偶四元数，极端扭转会"糖纸"）；没有 morph target；骨骼数受 JOINTS_0 的 u16 限制（实际 ≤65 535）。
 
 对照演示：`python tools/demo_skin.py` → `generated/skin_demo/`（连续蒙皮管 vs 刚性分段管，同一套 5 骨骼动画）。
+
+### 7.1 把现有单位改成蒙皮变体（GI / 狗，`proc/skinned_units.py`）
+
+不重写 builder，直接在现成单位上做后处理：
+
+1. 在每条腿的髋节点下补子节点 `leg_*_knee`（髋→膝两段骨骼）；
+2. 用连续管替换原来的腿圆柱：顶点权重在髋/膝之间线性混合，膝以下刚性跟随膝；
+3. 脚掌从髋节点挪到膝节点（保持世界位置不变：`v_knee = v_hip + (hip - knee)`）；
+4. 原 Walk 追加膝关节 `rx` 通道；Idle/Fire 不变；
+5. **结构重排（validator 要求）**：蒙皮 mesh 必须是场景根节点、且根节点不能有动画。所以把原根的动画/刚性零件/四肢全部挪到子节点 `rig`，根只留蒙皮 mesh：
+   - `root`（身份 TRS、无动画、`node.skin`）→ `rig`（承接原根动画 `ty/tx`）→ `rigid_body` + 髋/臂骨骼；
+   - 否则 Khronos 会报 `NODE_SKINNED_MESH_NON_ROOT` / `ANIMATION_CHANNEL_TARGET_NODE_SKIN` 警告；
+6. 变体**不注册进 `RA2_BUILDERS`**：59 个正式单位、golden、文档快照完全不变；`tests/test_skinned_units.py` 同时断言 59 注册表与 GI/狗原始 golden 哈希。
+
+实测：GI 变体 4 joints（2 腿 × 髋/膝）、狗 8 joints；两者 Khronos **0 error / 0 warning**；sprite 端与刚性躯干共用同一条管线（Walk 中间帧对比见 `generated/skinned_units/compare_*.png`）。

@@ -368,8 +368,7 @@ def build_glb(unit) -> bytes:
         view = add_view(struct.pack(f"<{len(vals)}f", *vals))   # IBM 视图不能标 ARRAY_BUFFER
         acc = add_accessor(view, len(key), COMPONENT_FLOAT, "MAT4")
         gl_skins.append({"joints": [index_of[j] for j in key],
-                         "inverseBindMatrices": acc,
-                         "skeleton": index_of[key[0]]})
+                         "inverseBindMatrices": acc})
         skin_cache[key] = len(gl_skins) - 1
         return skin_cache[key]
 

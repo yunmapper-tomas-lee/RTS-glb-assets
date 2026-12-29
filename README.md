@@ -21,7 +21,7 @@ python -m proc.main ra2_allies_grizzly --dirs 16 --anim   # 单个单位 + 动�
 python -m proc.main --legacy     # 追加 6 个 legacy 单位 → generated/legacy/
 python -m proc.check_symmetry    # z 镜像对称审计
 
-python -m unittest discover -s tests -t .   # 82 个测试（零第三方依赖；兼容 pytest）
+python -m unittest discover -s tests -t .   # 91 个测试（零第三方依赖；兼容 pytest）
 ```
 
 ## 仓库结构
@@ -36,15 +36,17 @@ proc/                 生成器源码（纯 Python）
   render.py           斜轴软光栅 painter（共享视窗 + RGB bleed；贴图面 z-buffer + mipmap/双线性）
   textured_demo.py    P1 对照演示单位（同一 grizzly 几何 + 贴图，不注册进 59 单位）
   skin_demo.py        P3 对照演示：连续蒙皮管 vs 刚性分段（不注册进 59 单位）
+  skinned_units.py    P3 落地：GI/狗 的"刚性躯干 + 蒙皮腿"变体（不注册进 59 单位）
   ra2_units.py        59 个 RA2 单位
   units.py            6 个 legacy 写实单位
   main.py / build_ra2.py / check_symmetry.py   三个入口
   docs/               技术文档（从 README.md 开始）
-tests/                82 个 unittest + tests/golden/glb_sha256.json 二进制基线
+tests/                91 个 unittest + tests/golden/glb_sha256.json 二进制基线
 generated/            产物：glb/（59 RA2）、sprites/、anim/；legacy/ 下是 6 个 legacy
 tools/validate_glb.mjs  可选 Khronos glTF-Validator 外部校验（node，不进入运行依赖）
 tools/demo_textured.py  P1 对照：生成带贴图 GLB + plain/textured 对照图
 tools/demo_skin.py      P3 对照：生成蒙皮 GLB + 蒙皮/刚性动画对照图
+tools/demo_skinned_units.py  P3 落地：GI/狗 变体 + rigid/skinned 对照图
 ```
 
 ## 契约速查
@@ -60,7 +62,8 @@ tools/demo_skin.py      P3 对照：生成蒙皮 GLB + 蒙皮/刚性动画对照
   UV 只有 `triplanar` / `decal` 两种，程序化生成、零外部素材。演示见 `tools/demo_textured.py`。
 - **P3 蒙皮**：骨骼 = 普通 `Node` 子树（复用 TRS/动画通道），`geom.skinned(mesh, joints, weights)`；
   GLB 写 `skins + JOINTS_0/WEIGHTS_0`，sprite 端 CPU LBS。蒙皮 mesh 必须挂在身份 TRS 节点。
-  演示见 `tools/demo_skin.py`（连续蒙皮管 vs 刚性分段）。
+  演示见 `tools/demo_skin.py`（连续蒙皮管 vs 刚性分段）；
+  落地见 `proc/skinned_units.py`（GI/狗 的"刚性躯干 + 蒙皮腿"变体，不注册进 59 单位）。
 
 ## 已知边界
 
