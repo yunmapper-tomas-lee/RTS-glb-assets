@@ -12,7 +12,7 @@ import math
 import struct
 
 from . import geom, texture
-from .model import _lerp_keys, anim_extras, euler_to_quat, mat_inv, node_globals
+from .model import _lerp_keys, anim_extras, euler_to_quat, mat_inv, node_globals, quantize
 
 CHUNK_JSON = 0x4E4F534A
 CHUNK_BIN = 0x004E4942
@@ -364,7 +364,7 @@ def build_glb(unit) -> bytes:
             m = mat_inv(rest_globals[j])
             for col in range(4):
                 for row in range(4):
-                    vals.append(m[row][col])       # glTF MAT4 列主序
+                    vals.append(quantize(m[row][col]))       # glTF MAT4 列主序
         view = add_view(struct.pack(f"<{len(vals)}f", *vals))   # IBM 视图不能标 ARRAY_BUFFER
         acc = add_accessor(view, len(key), COMPONENT_FLOAT, "MAT4")
         gl_skins.append({"joints": [index_of[j] for j in key],
@@ -485,9 +485,9 @@ def build_glb(unit) -> bytes:
     for n in nodes:
         gn = {
             "name": n.name,
-            "translation": n.pos,
+            "translation": [quantize(v) for v in n.pos],
             "rotation": euler_to_quat(n.rot),
-            "scale": n.scale,
+            "scale": [quantize(v) for v in n.scale],
         }
         kids = [index_of[c.name] for c in n.children]
         if kids:
@@ -517,10 +517,12 @@ def build_glb(unit) -> bytes:
                          if p in ("s", "sx", "sy", "sz")}
 
             def _pack(vals, ctype, atype, count):
+                vals = [quantize(v) for v in vals]
                 v_out = add_view(struct.pack(f"<{len(vals)}f", *vals))
                 return add_accessor(v_out, count, ctype, atype)
 
             def _pack_times(times):
+                times = [quantize(t) for t in times]
                 v_time = add_view(struct.pack(f"<{len(times)}f", *times))
                 return add_accessor(v_time, len(times), COMPONENT_FLOAT, "SCALAR",
                                     [times[0]], [times[-1]])

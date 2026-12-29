@@ -104,7 +104,7 @@ python -m proc.main ra2_soviet_rhino --dirs 8 --anim
 ```powershell
 python -m proc.build_ra2          # 全部（约 4.5–5.7 s）
 python -m proc.check_symmetry     # 全部（约 1 s）
-python -m unittest discover -s tests -t .    # 99 case，约 30–40 s；几何变化会触发 golden 差异
+python -m unittest discover -s tests -t .    # 100 case，约 30–40 s；几何变化会触发 golden 差异
 ```
 
 把新单位补进 07 篇 §7 的清单表（值从 GLB 里读，不要手猜）：
@@ -322,6 +322,7 @@ anims["Walk"]["turret"] = {"ry": [(0, 0), (0.35, 4), (0.7, 0)]}    # 行进中�
 | 无骨骼蒙皮（P3） | `geom.Mesh.weights/joints` + `glb` 的 `skins/JOINTS_0/WEIGHTS_0/IBM` + `render._world_parts` 的 CPU LBS；演示 `skin_demo.py`（连续管 vs 刚性分段），Khronos 校验 errors=0 |
 | 蒙皮未落到真实单位（P3 落地） | `skinned_units.py`：GI / 狗 的"刚性躯干 + 蒙皮腿"变体（根节点承载蒙皮、原根动画/刚性件挪到 `rig` 子节点），不注册进 59 单位；Khronos 0 error / 0 warning，原单位 golden 不变 |
 | 蒙皮质量/性能（P3.5） | `skinning.py` 向量化 LBS + DQS（sprite 可选 `skinning_mode="dqs"`）；`ik.py` 脚部贴地 IK；蒙皮 UV 锚绑定姿势；`--jobs` 多进程出图（与单进程逐字节一致）；demo 见 `generated/p35/` |
+| **CI 在 Ubuntu 上 golden 全红** | Windows/Linux `sin/cos` 差 1 ulp → GLB 字节漂移。`proc/dmath.py`（纯四则运算三角函数）+ `model.quantize()` 1e-6 量化；重新生成 59 GLB/golden；`tests/test_determinism.py` 用 1 ulp 扰动回归。另修 `tools/validate_glb.mjs` 的 ESM `require` 与 `.tools/node_modules` 解析 |
 
 **仍成立的问题 / 风险**：
 

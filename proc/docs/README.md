@@ -114,7 +114,7 @@ redelert-assets/
 │  ├─ build_ra2.py       (78 行)   # 只出 GLB 的入口 + RTS 合规门禁 check_rts
 │  ├─ check_symmetry.py (103 行)   # z=0 镜像对称审计
 │  └─ docs/                        # ← 本目录
-├─ tests/                          # 99 个 unittest case（零依赖，兼容 pytest）+ golden/glb_sha256.json
+├─ tests/                          # 100 个 unittest case（零依赖，兼容 pytest）+ golden/glb_sha256.json
 ├─ tools/
 │  ├─ validate_glb.mjs             # 可选：Khronos glTF-Validator 外部校验（node 脚本，不进 Python 管线）
 │  ├─ demo_textured.py             # P1 对照：生成 generated/demo_textured/ 的 GLB 与对照图

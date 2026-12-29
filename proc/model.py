@@ -7,6 +7,8 @@
 - 渲染器与 GLB 导出共用同一采样语义。
 """
 import math
+
+from . import dmath
 from typing import TypedDict
 
 # 动画数据结构别名（供类型标注与阅读；运行时仍是普通 dict/list）
@@ -36,6 +38,18 @@ def mat_identity():
     return [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
 
 
+# 跨平台确定性：Windows(UCRT) 与 glibc 的 sin/cos 可能差 1 ulp，直接进入 GLB 会让
+# 同一单位在 Linux CI 上算出不同字节。所有 libm 结果先量化到 1e-6（几何精度 1 微米），
+# 下游只用四则运算/sqrt（IEEE 正确舍入），从而 Windows 与 Linux 产物逐字节一致。
+QUANT = 1e-6
+
+
+def quantize(x):
+    """量化到 1e-6 并把 -0.0 归一成 0.0（否则 struct.pack 字节不同）。"""
+    r = round(x, 6)
+    return 0.0 if r == 0.0 else r
+
+
 def mat_mul(a, b):
     return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
 
@@ -43,9 +57,9 @@ def mat_mul(a, b):
 def mat_trs(pos, rot_deg, scale):
     """T·Rz·Ry·Rx·S"""
     rx, ry, rz = (math.radians(v) for v in rot_deg)
-    cx, sx = math.cos(rx), math.sin(rx)
-    cy, sy = math.cos(ry), math.sin(ry)
-    cz, sz = math.cos(rz), math.sin(rz)
+    cx, sx = dmath.cos(rx), dmath.sin(rx)
+    cy, sy = dmath.cos(ry), dmath.sin(ry)
+    cz, sz = dmath.cos(rz), dmath.sin(rz)
     # R = Rz @ Ry @ Rx
     r = [
         [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
@@ -55,8 +69,8 @@ def mat_trs(pos, rot_deg, scale):
     m = mat_identity()
     for i in range(3):
         for j in range(3):
-            m[i][j] = r[i][j] * scale[j]
-        m[i][3] = pos[i]
+            m[i][j] = quantize(r[i][j] * scale[j])
+        m[i][3] = quantize(pos[i])
     return m
 
 
@@ -109,8 +123,9 @@ def node_globals(root, pose=None):
 
 def quat_axis(axis, deg):
     h = math.radians(deg) * 0.5
-    s = math.sin(h)
-    return [axis[0] * s, axis[1] * s, axis[2] * s, math.cos(h)]
+    s = dmath.sin(h)
+    return [quantize(axis[0] * s), quantize(axis[1] * s), quantize(axis[2] * s),
+            quantize(dmath.cos(h))]
 
 
 def quat_mul(a, b):
@@ -129,7 +144,8 @@ def euler_to_quat(rot_deg):
     qx = quat_axis((1, 0, 0), rot_deg[0])
     qy = quat_axis((0, 1, 0), rot_deg[1])
     qz = quat_axis((0, 0, 1), rot_deg[2])
-    return quat_mul(qz, quat_mul(qy, qx))
+    q = quat_mul(qz, quat_mul(qy, qx))
+    return [quantize(c) for c in q]
 
 
 # ---------- 模型结构 ----------

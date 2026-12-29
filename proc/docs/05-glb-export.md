@@ -418,6 +418,17 @@ P1.5 起，带贴图的 sprite 路径不再依赖画家顺序：`_draw_textured`
 - 无 morph target / 无 blend shape；面部表情这类需求不在当前范围。
 - sprite 端 CPU 蒙皮是逐顶点 Python 循环：骨骼多、顶点多时会变慢（demo 的 5 骨骼/240 顶点可忽略）；需要时可向量化或缓存骨骼矩阵。
 
+### 8.7 跨平台确定性（CI 必须过）
+
+同一份代码在 Windows(UCRT) 与 Linux(glibc) 上，`sin/cos` 可能差 1 ulp；这些值经矩阵/几何放大后会让 GLB 字节不同，CI 的 golden 与 `git diff generated/glb` 就会全红（本仓库真实踩过）。
+
+修法两层：
+
+1. **不用 libm**：`proc/dmath.py` 用“规约到 [-π/4, π/4] + 泰勒多项式”实现纯 IEEE 四则运算的 `sin/cos`；`model.mat_trs`、`quat_axis`、`geom` 的圆柱/球/放样都改用它。
+2. **量化**：`model.quantize()` 把 libm 结果/矩阵/顶点量化到 **1e-6**（几何精度 1 微米），并把 `-0.0` 归一成 `0.0`；GLB 的节点 TRS、动画关键帧、IBM 也走同一量化。
+
+回归：`tests/test_determinism.py` 给 `math.sin/cos` 注入 1 ulp 扰动后重建，断言 GLB 哈希不变；CI 里的 `git diff --exit-code -- generated/glb/` 是第二道。
+
 ---
 
 ## 9. 一份实测产物的解剖（`ra2_allies_grizzly.glb`，67,956 B）

@@ -35,7 +35,7 @@
 │ 静态烘焙/primitive 共享/动画   │ 共享 lock/世界坐标缓存/拼板              │
 └────────────────────────────────┴─────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ 质量层   tests/（99 个 unittest case：契约、几何、GLB 门禁、渲染、CLI、   │
+│ 质量层   tests/（100 个 unittest case：契约、几何、GLB 门禁、渲染、CLI、   │
 │          golden 哈希；零第三方依赖，兼容 pytest）                          │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
@@ -148,7 +148,7 @@ loop 集合挂在 `Unit` 上：`model.Unit.__init__(..., loop_anims=None)` 默�
   `main.py`   209   低   改 CLI 与输出布局（legacy 隔离、meta schema）  
   `build_ra2.py`   78   低   改 RTS 门禁 `check_rts`  
   `check_symmetry.py`   103   低   加白名单  
-  `tests/`   99 case   中   改契约或几何时同步更新（`golden/glb_sha256.json` 是 59 个 GLB 的 sha256 基线）  
+  `tests/`   100 case   中   改契约或几何时同步更新（`golden/glb_sha256.json` 是 59 个 GLB 的 sha256 基线）  
 
 `ra2_units.py` 的隐含结构（改动时保持）：
 
@@ -170,4 +170,4 @@ loop 集合挂在 `Unit` 上：`model.Unit.__init__(..., loop_anims=None)` 默�
 - 瓶颈在 sprite 出图：单张 512² 超采样 tile 约 **0.7 s**（其中 `_bleed_rgb` 约 0.61 s，`_collect` 约 0.05 s）。32 向单单位约 22 s，加拼板后全量 59 单位约 22 分钟量级；旧实现单 tile 约 6.4 s（RGB bleed 占 97%）。
 - GLB 输出是确定性字节（无时间戳、无随机数），**可直接进 git 做二进制 diff 回归**（`tests/golden/glb_sha256.json` 就是干这个的）；sprite 同理（painter 无抖动）。
 - `prim_cache` 的键是几何字节的 blake2b 摘要，摘要只取决于字节内容，因此字典迭代顺序不影响产物字节（Python 3.7+ 保序，仍是确定的）。
-- 门禁在 `python -O` 下依然生效（`GLBError` 而非 assert）；`tests/` 99 个 case 约 30–40 s 全绿（含多进程用例）。
+- 门禁在 `python -O` 下依然生效（`GLBError` 而非 assert）；`tests/` 100 个 case 约 30–40 s 全绿（含多进程用例）。

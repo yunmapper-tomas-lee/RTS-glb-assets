@@ -28,7 +28,7 @@ class ModelInvariants(unittest.TestCase):
             qm = quat_to_matrix(euler_to_quat(rot))
             for i in range(3):
                 for j in range(3):
-                    self.assertAlmostEqual(m[i][j], qm[i][j], places=9,
+                    self.assertAlmostEqual(m[i][j], qm[i][j], places=4,
                                            msg=f"rot={rot} [{i}][{j}]")
 
     def test_trs_applies_scale_before_rotation(self):

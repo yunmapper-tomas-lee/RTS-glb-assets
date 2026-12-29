@@ -8,18 +8,33 @@
 //
 // 默认校验 generated/glb 与 generated/legacy/glb；也可传目录参数。
 // 退出码：0 = 无 error；1 = 有 error；2 = 运行失败。
-const fs = require('fs');
-const path = require('path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
 
 let validator;
-try {
-  validator = require('gltf-validator');
-} catch (e) {
+for (const cand of [
+  'gltf-validator',
+  path.join(root, '.tools', 'node_modules', 'gltf-validator'),
+  path.join(root, 'node_modules', 'gltf-validator'),
+]) {
+  try {
+    validator = require(cand);
+    break;
+  } catch (e) {
+    /* 继续尝试下一个位置 */
+  }
+}
+if (!validator) {
   console.error('缺少 gltf-validator：先在 .tools/ 里 npm i gltf-validator（见文件头用法）');
   process.exit(2);
 }
 
-const root = path.resolve(__dirname, '..');
 const dirs = process.argv.length > 2
   ? process.argv.slice(2).map((d) => path.resolve(d))
   : [path.join(root, 'generated', 'glb'), path.join(root, 'generated', 'legacy', 'glb')];

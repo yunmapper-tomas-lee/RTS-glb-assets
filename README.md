@@ -21,7 +21,7 @@ python -m proc.main ra2_allies_grizzly --dirs 16 --anim   # 单个单位 + 动�
 python -m proc.main --legacy     # 追加 6 个 legacy 单位 → generated/legacy/
 python -m proc.check_symmetry    # z 镜像对称审计
 
-python -m unittest discover -s tests -t .   # 99 个测试（零第三方依赖；兼容 pytest）
+python -m unittest discover -s tests -t .   # 100 个测试（零第三方依赖；兼容 pytest）
 ```
 
 ## 仓库结构
@@ -42,7 +42,7 @@ proc/                 生成器源码（纯 Python）
   units.py            6 个 legacy 写实单位
   main.py / build_ra2.py / check_symmetry.py   三个入口
   docs/               技术文档（从 README.md 开始）
-tests/                99 个 unittest + tests/golden/glb_sha256.json 二进制基线
+tests/                100 个 unittest + tests/golden/glb_sha256.json 二进制基线
 generated/            产物：glb/（59 RA2）、sprites/、anim/；legacy/ 下是 6 个 legacy
 tools/validate_glb.mjs  可选 Khronos glTF-Validator 外部校验（node，不进入运行依赖）
 tools/demo_textured.py  P1 对照：生成带贴图 GLB + plain/textured 对照图
@@ -68,6 +68,7 @@ tools/demo_p35.py       P3.5：DQS vs LBS + 蒙皮贴图 + 多进程基准
   落地见 `proc/skinned_units.py`（GI/狗 的"刚性躯干 + 蒙皮腿"变体，不注册进 59 单位）。
 - **P3.5 质量项**：`skinning.py` 向量化 LBS/DQS（sprite 可选 DQS）、`ik.py` 脚部贴地、
   蒙皮 UV 锚绑定姿势、`--jobs` 多进程出图；演示 `tools/demo_p35.py`。
+- **跨平台确定性**：`dmath.py` 纯 Python 三角函数 + 1e-6 量化，Windows 与 Linux CI 的 GLB 逐字节一致。
 
 ## 已知边界
 

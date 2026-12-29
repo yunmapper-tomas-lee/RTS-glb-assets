@@ -5,6 +5,9 @@ face 顶点环绕序统一为"从面外侧看逆时针"（outward 校准时用�
 """
 import math
 
+from . import dmath
+from .model import quantize
+
 
 class Mesh:
     __slots__ = ("verts", "faces", "texture", "uv_mode", "uv_scale", "uv_wrap",
@@ -12,7 +15,8 @@ class Mesh:
 
     def __init__(self, verts, faces, *, texture=None, uv_mode="triplanar",
                  uv_scale=1.0, uv_wrap="repeat", weights=None, joints=None):
-        self.verts = verts          # list[(x, y, z)]
+        # 顶点坐标量化到 1e-6：保证 Windows/Linux 的 libm 差异不会进入 GLB 字节
+        self.verts = [(quantize(x), quantize(y), quantize(z)) for (x, y, z) in verts]
         self.faces = faces          # list[list[int]]
         # P1：可选贴图。texture 是 proc.texture.TEXTURES 的键；None = 沿用顶点色。
         self.texture = texture
@@ -47,7 +51,7 @@ def cylinder(radius, height, segments=16, axis="y"):
     for level in (-height / 2, height / 2):
         for k in range(segments):
             a = 2 * math.pi * k / segments
-            u, v = radius * math.cos(a), radius * math.sin(a)
+            u, v = radius * dmath.cos(a), radius * dmath.sin(a)
             if axis == "y":
                 verts.append((u, level, v))
             elif axis == "z":
@@ -113,9 +117,9 @@ def uv_sphere(radius, segments=10, rings=6):
         phi = math.pi * j / rings
         for i in range(segments):
             theta = 2 * math.pi * i / segments
-            verts.append((radius * math.sin(phi) * math.cos(theta),
-                          radius * math.cos(phi),
-                          radius * math.sin(phi) * math.sin(theta)))
+            verts.append((radius * dmath.sin(phi) * dmath.cos(theta),
+                          radius * dmath.cos(phi),
+                          radius * dmath.sin(phi) * dmath.sin(theta)))
     verts.append((0, -radius, 0))  # 南极
     faces = []
     # 北极帽
@@ -146,7 +150,7 @@ def loft(sections, segments=12, ring=None, arc=None):
     arc:     (a0, a1) 角度范围（0°=顶部 +y），只生成该范围的侧壁且不封端，用于做"鞍状贴层"。
     """
     if ring is None:
-        ring = [(math.cos(2 * math.pi * k / segments), math.sin(2 * math.pi * k / segments))
+        ring = [(dmath.cos(2 * math.pi * k / segments), dmath.sin(2 * math.pi * k / segments))
                 for k in range(segments)]
     n = len(ring)
     verts = []
