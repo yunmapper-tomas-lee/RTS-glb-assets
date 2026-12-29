@@ -33,8 +33,6 @@ jobs:
       # 3) 可选：Khronos 官方 glTF-Validator（node 侧，非运行依赖）
       - name: Khronos glTF-Validator
         run: |
-          mkdir -p .tools && cd .tools
           npm init -y >/dev/null
           npm install gltf-validator --no-audit --no-fund
-          cd ..
           node tools/validate_glb.mjs

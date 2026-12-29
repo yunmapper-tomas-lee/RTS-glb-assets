@@ -3,8 +3,8 @@
 //
 // 用法（任选其一）：
 //   npm i -g gltf-validator && node tools/validate_glb.mjs
-//   mkdir .tools && cd .tools && npm init -y && npm i gltf-validator
-//   node ../tools/validate_glb.mjs
+//   在仓库根：npm init -y && npm i gltf-validator && node tools/validate_glb.mjs
+//   在 tools/gltfval：npm init -y && npm i gltf-validator && node ../validate_glb.mjs
 //
 // 默认校验 generated/glb 与 generated/legacy/glb；也可传目录参数。
 // 退出码：0 = 无 error；1 = 有 error；2 = 运行失败。
@@ -20,8 +20,9 @@ const root = path.resolve(__dirname, '..');
 let validator;
 for (const cand of [
   'gltf-validator',
-  path.join(root, '.tools', 'node_modules', 'gltf-validator'),
   path.join(root, 'node_modules', 'gltf-validator'),
+  path.join(root, 'tools', 'gltfval', 'node_modules', 'gltf-validator'),
+  path.join(root, '.tools', 'node_modules', 'gltf-validator'),
 ]) {
   try {
     validator = require(cand);
