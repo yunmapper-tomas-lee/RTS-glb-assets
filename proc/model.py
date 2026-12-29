@@ -69,6 +69,42 @@ def mat_apply(m, v):
     )
 
 
+def mat_inv(m):
+    """4x4 逆（高斯-约当）；矩阵奇异时抛 ValueError（如节点 scale 含 0）。"""
+    n = 4
+    a = [row[:] + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(m)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(a[r][col]))
+        if abs(a[piv][col]) < 1e-12:
+            raise ValueError("矩阵奇异：含 0 缩放，无法求逆")
+        a[col], a[piv] = a[piv], a[col]
+        d = a[col][col]
+        a[col] = [v / d for v in a[col]]
+        for r in range(n):
+            if r != col and a[r][col]:
+                f = a[r][col]
+                a[r] = [rv - f * cv for rv, cv in zip(a[r], a[col])]
+    return [row[n:] for row in a]
+
+
+def node_globals(root, pose=None):
+    """节点名 → 4x4 世界矩阵。pose=None 时用静态 TRS（即绑定姿势）。"""
+    out = {}
+
+    def rec(node, pm):
+        if pose is not None and node.name in pose:
+            pos, rot, sc = pose[node.name]
+        else:
+            pos, rot, sc = node.pos, node.rot, node.scale
+        m = mat_mul(pm, mat_trs(pos, rot, sc))
+        out[node.name] = m
+        for c in node.children:
+            rec(c, m)
+
+    rec(root, mat_identity())
+    return out
+
+
 # ---------- 四元数（GLB 动画输出用） ----------
 
 def quat_axis(axis, deg):

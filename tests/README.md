@@ -8,7 +8,7 @@ python -m unittest discover -s tests -t .
 pytest
 ```
 
-测试分五组，全部秒级到十几秒：
+测试文件如下，全部秒级到十几秒：
 
 | 文件 | 覆盖 | 对应审查项 |
 |---|---|---|
@@ -19,6 +19,7 @@ pytest
 | `test_render.py` | 方向数校验、共享 lock（只调 1 次）、世界坐标复用、RGB bleed 逐位等价 | P1-5、P1-6 |
 | `test_pipeline.py` | 注册表隔离、meta 与 GLB extras 同源、CLI 端到端、legacy 隔离 | P1-2、P1-4 |
 | `test_texture.py` | P1：贴图确定性、UV 投影、贴图 GLB（images/textures/material 链路）、贴图渲染与 plain 的差异 | P1 |
+| `test_skin.py` | P3：权重归一化/影响数、CPU 蒙皮（单骨骼旋转、静止姿势）、skins/JOINTS_0/WEIGHTS_0/IBM 链路、刚性对照无 skin、渲染确定性 | P3 |
 
 ## golden 哈希怎么更新
 

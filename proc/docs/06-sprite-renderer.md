@@ -2,7 +2,7 @@
 
 渲染器是一个**纯 CPU 的斜轴（2.5D）painter**：把每个面投影成 2D 多边形，按深度从远到近填充，得到 RA2 那种"等轴测斜视角"的 sprite。它不追求物理正确，追求**稳定、可重复、边缘干净**（RTS 精灵图需要大量方向帧，任何抖动/黑边都会在游戏里被放大）。
 
-`render.py` 共 512 行：投影/光照/painter/超采样/RGB bleed/共享视窗/拼板。两个入口约定：
+`render.py` 共 538 行：投影/光照/painter/超采样/RGB bleed/共享视窗/拼板。两个入口约定：
 
 - 方向数只接受 **`DIR_CHOICES = (4, 8, 16, 32, 64)`**（`render.validate_dirs`，非法值 `raise RenderError`）。
 - 渲染失败（无可见面 / 方向数非法）统一 `raise RenderError`，不是 `assert`。
@@ -224,6 +224,27 @@ world_parts（含 mesh） → _mesh_faces 计算逐顶点 UV/深度（UV 用模�
 
 ---
 
+## 5.6 P3：CPU 蒙皮
+
+`_world_parts(unit, pose)` 里，当 `mesh.weights` 非空时：
+
+```python
+bind = node_globals(unit.root)            # 绑定姿势（静态 TRS）
+cur  = node_globals(unit.root, pose)      # 当前姿势
+M[j] = cur[j] × inverse(bind[j])          # 每根骨骼的 skin 矩阵
+v'   = Σ w · M[j] · v                     # LBS，顶点已在根空间
+```
+
+- 骨骼就是普通 `Node`，`pose` 来自同一个 `sample_anim`，所以 Idle/Walk/Fire、关键帧插值、循环语义与刚性动画完全一致；
+- skin 矩阵按 `mesh.joints` 元组缓存（同一 mesh 的顶点复用），每个 mesh 最多算一次；
+- 蒙皮后的顶点与刚性 mesh 走同一条下游管线（投影/背面剔除/painter 或贴图 z-buffer 光栅），无需分支；
+- 无蒙皮单位多出的成本只是两次 `node_globals` 遍历（节点数 ~100，可忽略）；
+- **限制**：LBS 无对偶四元数（极端弯折收缩）；逐顶点 Python 循环，骨骼/顶点极多时需向量化。
+
+实际效果对照：`python tools/demo_skin.py` → `generated/skin_demo/{compare_skin,rest_vs_pose}.png`。
+
+---
+
 ## 6. 三种输出函数
 
 ### 6.1 `render_unit(unit, yaw_deg=0.0, anim_name=None, t=0.0, cell=512, pad=0.06, lock=None)`
@@ -279,6 +300,8 @@ tiles = [_draw(fs, lock, cell) for fs in collected]
 | 贴图无各向异性过滤 | 极端斜视角轻微模糊/闪烁 | mip 是 2×2 盒式平均；需要时换 LANCZOS 生成 mip 或加各向异性 |
 | 无透明/半透明材质 | 玻璃、火焰、栅栏只能用不透明近似 | 材质系统扩展（alpha blend/depth sort 策略） |
 | 逐面平直着色 | 曲面有可见棱（球、loft） | 提高段数；或接受 RA2 硬朗风格 |
+| 只有线性混合蒙皮（LBS） | 极端扭转/180° 弯折时关节处收缩（"糖纸"） | 对偶四元数蒙皮（导出与 sprite 都要改） |
+| 蒙皮是 Python 逐顶点循环 | 骨骼/顶点很多时出图变慢 | 向量化或缓存骨骼矩阵（当前 demo 规模无感） |
 | 无阴影/无环境光遮蔽 | 底部没有"贴地"感 | `edge` 描边 + 引擎侧画阴影（本项目刻意移除阴影管线） |
 | 无透视 | 近大远小不存在 | 设计如此（等轴测） |
 | 依赖 numpy | 无 numpy 时渲染直接失败（贴图路径也依赖它） | 装 numpy 或改写 bleed/光栅 |

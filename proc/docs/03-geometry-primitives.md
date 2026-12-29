@@ -1,12 +1,13 @@
 # 03 · 几何原语（`geom.py` 完全参考）
 
-`geom.py` 有 281 行，但它是整个项目的"建模语言"：8 个原语 + 3 个组合算子 + 4 个共享面内核函数（`newell_normal` / `centroid` / `iter_world_faces` / `iter_faces`）。它不提供 CSG、不提供曲线曲面，只提供 **顶点表 + 多边形面表** 的凸多面体。
+`geom.py` 有 315 行，但它是整个项目的"建模语言"：8 个原语 + 3 个组合算子 + 4 个共享面内核函数（`newell_normal` / `centroid` / `iter_world_faces` / `iter_faces`）。它不提供 CSG、不提供曲线曲面，只提供 **顶点表 + 多边形面表** 的凸多面体。
 
 数据模型：
 
 ```python
 class Mesh:
-    __slots__ = ("verts", "faces", "texture", "uv_mode", "uv_scale", "uv_wrap")
+    __slots__ = ("verts", "faces", "texture", "uv_mode", "uv_scale", "uv_wrap",
+                 "weights", "joints")
     verts: list[tuple[float, float, float]]   # 局部坐标，y-up
     faces: list[list[int]]                    # 每个面是顶点下标序列（多边形，不是三角形）
     # P1 可选贴图：texture = proc.texture.TEXTURES 的键；None = 沿用顶点色
@@ -14,11 +15,14 @@ class Mesh:
     uv_mode: "triplanar" | "decal"
     uv_scale: float
     uv_wrap: "repeat" | "clamp"
+    # P3 可选蒙皮：weights[i] = {joint_name: w}，与 verts 等长；joints 是骨骼节点名
+    weights: list[dict[str, float]] | None
+    joints: tuple[str, ...] | None
 ```
 
 - 位置一律**局部坐标**，由 `_put()`/`Node.part()` 里调 `transformed()` 摆到节点局部空间。
 - 面是**任意多边形**，导出与渲染时才 fan 三角化。因此四边形/五边形的面不会增加建模负担。
-- 顶点色/材质不在 `Mesh` 里，在 `Node.parts` 的 `(mesh, rgb, shiny)` 三元组里；P1 贴图挂在 `Mesh` 上（`geom.textured(mesh, "camo")`），`transformed/mirrored_z/merge` 会保留这些属性。
+- 顶点色/材质不在 `Mesh` 里，在 `Node.parts` 的 `(mesh, rgb, shiny)` 三元组里；P1 贴图挂在 `Mesh` 上（`geom.textured(mesh, "camo")`），P3 蒙皮挂在 `Mesh` 上（`geom.skinned(mesh, joints, weights)`，权重自动归一化）；`transformed/mirrored_z/merge` 会保留这些属性。
 
 ---
 

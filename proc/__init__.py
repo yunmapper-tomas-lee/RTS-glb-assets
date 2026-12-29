@@ -35,6 +35,14 @@
 - `render.py` 对带贴图面走 numpy 光栅（`_draw_textured`：z-buffer + 双线性/mipmap + 描边），无贴图面仍走原 painter。
 - 演示：`python tools/demo_textured.py` → `generated/demo_textured/`。
 
+## 蒙皮（P3）
+- 骨骼就是普通 `Node`（父节点 = 骨骼父级，TRS = 绑定姿势，动画通道照旧）。
+- `geom.skinned(mesh, joints, weights)` 挂逐顶点权重（自动归一化，导出取前 4 影响）。
+- `glb.py` 写 `skins[{joints, inverseBindMatrices, skeleton}]` + `JOINTS_0/WEIGHTS_0`；
+  蒙皮 mesh 必须挂在身份 TRS 节点（glTF 忽略该节点 transform）。
+- `render.py` 的 `_world_parts` 做 CPU LBS：`v' = Σ w · current(bone) × inverse(bind(bone)) · v`。
+- 演示：`python tools/demo_skin.py` → `generated/skin_demo/`（连续蒙皮 vs 刚性分段）。
+
 ## 校验与测试
 - build_glb / verify_glb 用 GLBError + _require 报错（不是 assert），python -O 不会阉割门禁。
 - 测试：python -m unittest discover -s tests -t .（或 pytest）；golden 哈希在 tests/golden/。

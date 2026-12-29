@@ -328,3 +328,32 @@ def build_ra2_soviet_rhino():
 | Walk 有的快有的慢 | 直接返回 `Unit(...)` 绕过 `rts.finalize`（`normalize_walk` 未执行） |
 | 引擎里炮塔乱转 | Idle 里驱动了 `turret`（必须用 `_turret_idle`） |
 | 引擎把 squid/drone 当建筑 | 类型推断是关键词猜，用 `finalize(..., unit_type="sea"/"air")` 显式覆盖（07 篇 §6） |
+
+---
+
+## 7. P3：骨骼蒙皮
+
+设计原则：**骨骼就是普通 `Node`**，复用现有 TRS、节点名、动画通道与 `sample_anim`，不引入第二套骨架数据结构。
+
+```python
+root = Node("hull")                       # 必须是身份 TRS（glTF 蒙皮节点 transform 会被忽略）
+b0 = root.add(Node("b0", pos=(0, 0.7, 0)))
+b1 = b0.add(Node("b1", pos=(0.5, 0, 0)))  # 骨骼层级 = 节点层级
+b2 = b1.add(Node("b2", pos=(0.5, 0, 0)))
+
+mesh = geom.skinned(geom.loft(sections), ("b0", "b1", "b2"), weights)
+root.part(mesh, color)                    # 蒙皮 mesh 挂在根节点上
+
+anims = {"Idle": {"b1": {"rz": [...]}, "b2": {"rz": [...]}}}
+unit = finalize("...", root, anims)       # 与普通单位同一套流程
+```
+
+- **权重**：`weights[i] = {bone_name: w}`，`geom.skinned` 自动归一化；导出取权重最大的 **4 个** 影响（多余截断后重新归一化由权重和门禁保证）；
+- **绑定姿势 = 静态 TRS**：`model.node_globals(root)`（pose=None）就是 bind pose，不额外存字段；
+- **蒙皮矩阵**：`M_bone = currentWorld(bone) × inverse(bindWorld(bone))`，顶点 `v' = Σ w · M_bone · v`（线性混合蒙皮 LBS）；
+- **约束**：蒙皮 mesh 必须挂在一个**身份 TRS 节点**上（通常是单位根），顶点在根空间；导出端 `_require` 会拦；同一节点不能混蒙皮/非蒙皮零件（glTF `node.skin` 是节点级）；
+- **GLB**：`skins[{joints, inverseBindMatrices, skeleton}]` + primitive 的 `JOINTS_0`(VEC4 u16)/`WEIGHTS_0`(VEC4 f32)，动画仍然只写骨骼节点的 TRS 通道；
+- **sprite**：`render._world_parts` 里做 CPU 蒙皮（每帧算一次骨骼矩阵），之后与普通 mesh 共用投影/光照/贴图/光栅；
+- **限制**：只有 LBS（无对偶四元数，极端扭转会"糖纸"）；没有 morph target；骨骼数受 JOINTS_0 的 u16 限制（实际 ≤65 535）。
+
+对照演示：`python tools/demo_skin.py` → `generated/skin_demo/`（连续蒙皮管 vs 刚性分段管，同一套 5 骨骼动画）。

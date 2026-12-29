@@ -17,7 +17,8 @@ from functools import lru_cache
 from PIL import Image, ImageDraw
 
 from . import geom, texture
-from .model import anim_duration, mat_apply, mat_identity, mat_mul, mat_trs, sample_anim
+from .model import (anim_duration, mat_apply, mat_identity, mat_inv, mat_mul, mat_trs,
+                    node_globals, sample_anim)
 
 # 投影参数：仰角 = atan(h / (√2·d))，h=1.4 ≈ 44.7°
 _D, _H = 1.0, 1.4
@@ -63,8 +64,20 @@ def _world_parts(unit, pose):
     """[(rgb, [世界顶点], faces, shiny, mesh)]——一帧只遍历一次节点树。
 
     带 mesh 是为了让 P1 贴图面知道 texture/uv_mode；无贴图时下游完全忽略它。
+    P3：`mesh.weights` 非空时做 CPU 蒙皮（当前姿势骨骼矩阵 × 绑定姿势逆），
+    顶点已在场景根空间（与 glTF 蒙皮语义一致，节点必须身份 TRS）。
     """
     out = []
+    bind = node_globals(unit.root)          # 绑定姿势（静态 TRS）
+    cur = node_globals(unit.root, pose)     # 当前姿势
+    skin_cache = {}
+
+    def _skin_mats(joints):
+        mats = skin_cache.get(joints)
+        if mats is None:
+            mats = [mat_mul(cur[j], mat_inv(bind[j])) for j in joints]
+            skin_cache[joints] = mats
+        return mats
 
     def rec(node, parent_m):
         if pose:
@@ -73,7 +86,20 @@ def _world_parts(unit, pose):
             pos, rot, sc = node.pos, node.rot, node.scale
         m = mat_mul(parent_m, mat_trs(pos, rot, sc))
         for mesh, color, shiny in node.parts:
-            verts = [mat_apply(m, v) for v in mesh.verts]
+            if mesh.weights is not None:
+                mats = _skin_mats(mesh.joints)
+                idx = {name: i for i, name in enumerate(mesh.joints)}
+                verts = []
+                for i, v in enumerate(mesh.verts):
+                    acc = [0.0, 0.0, 0.0]
+                    for name, w in mesh.weights[i].items():
+                        p = mat_apply(mats[idx[name]], v)
+                        acc[0] += w * p[0]
+                        acc[1] += w * p[1]
+                        acc[2] += w * p[2]
+                    verts.append((acc[0], acc[1], acc[2]))
+            else:
+                verts = [mat_apply(m, v) for v in mesh.verts]
             out.append((color, verts, mesh.faces, shiny, mesh))
         for c in node.children:
             rec(c, m)

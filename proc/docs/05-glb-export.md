@@ -1,6 +1,6 @@
 # 05 · GLB 导出（`glb.py` 完全参考）
 
-`glb.py`（675 行）是项目里最"硬"的一段：没有任何 glTF 库，直接 `struct.pack` 拼二进制。大致分布：**几何处理（weld + auto-smooth + UV）约一半，打包/节点/材质/贴图约三分之一，动画合成约五分之一**。
+`glb.py`（793 行）是项目里最"硬"的一段：没有任何 glTF 库，直接 `struct.pack` 拼二进制。大致分布：**几何处理（weld + auto-smooth + UV）约一半，打包/节点/材质/贴图约三分之一，动画合成约五分之一**。
 
 输出契约：**glTF 2.0 二进制（.glb）**，无扩展、无贴图、无蒙皮；顶点色 + 两个固定 PBR 材质 + 每节点 TRS + 三条以内动画。
 
@@ -303,6 +303,31 @@ if prims: gl_meshes.append({"name": n.name, "primitives": prims}); gn["mesh"] = 
 
 P1 起，带贴图的零件会追加材质（索引从 2 开始）：同名 `matte/shiny` 参数 + `baseColorTexture`（引用 `textures[]` → `images[]`，PNG 内嵌在 BIN chunk 的 bufferView 里），并按 `(shiny, texture, wrap)` 分组 primitive。**无贴图单位仍然只有上面两条材质、且不写 `images/samplers/textures` 数组，JSON 与重构前逐字节一致**。实测 `ra2_demo_grizzly_textured`：6 张 256² PNG、6 个 texture、8 个材质（2 基础 + 6 贴图档）。
 
+### 6.1 蒙皮（P3）
+
+带 `mesh.weights` 的 primitive 会额外写：
+
+```python
+attrs["JOINTS_0"]  = accessor(COMPONENT_UNSIGNED_SHORT, "VEC4", count=顶点数)
+attrs["WEIGHTS_0"] = accessor(COMPONENT_FLOAT, "VEC4", count=顶点数)
+gn["skin"] = skin_index
+```
+
+`skins[]`：
+
+```python
+{"joints": [node indices], "skeleton": joints[0],
+ "inverseBindMatrices": accessor(MAT4, count=len(joints))}
+```
+
+- **IBM 视图不能标 `ARRAY_BUFFER`**（Khronos validator 的 `BUFFER_VIEW_TARGET_OVERRIDE`）：用 `add_view(data)` 不传 target；
+- IBM = `inverse(骨骼绑定姿势世界矩阵)`，MAT4 按 **列主序** 打包（`m[row][col]` 取 `[col][row]` 写入）；
+- 蒙皮 mesh 必须挂在**身份 TRS 节点**（glTF 会忽略该节点 transform），同一节点不能混蒙皮/非蒙皮 primitive；
+- 每个顶点最多 4 个影响，导出前按权重降序截断并校验权重和 = 1；
+- 权重与 joint 索引都计入 primitive 缓存键（`skin_key`），避免不同权重/骨骼集合错误共享 accessor。
+
+实测 `ra2_demo_tentacle_skinned`：1 个 skin / 5 joints；`JOINTS_0+WEIGHTS_0` 与普通属性并存，Khronos validator **0 error / 0 warning**。
+
 ---
 
 ## 7. `verify_glb` 的校验清单（改导出器后必须全绿）
@@ -321,6 +346,7 @@ P1 起，带贴图的零件会追加材质（索引从 2 开始）：同名 `mat
 | 8 | 每个 primitive 含 `NORMAL` 与 `TEXCOORD_0` | `verify_glb` | 引擎着色/贴图管线崩（历史 P0-1） |
 | 9 | 动画：`channels` 非空；channel 的 `node` 越界检查；`path ∈ {translation,rotation,scale}`；同节点同 path 不重复；`sampler` 索引合法；`len(animations) == expect_anims` | `verify_glb` | 违反 glTF 规范 / 动画丢失（历史 P0-3） |
 | 10 | 贴图链路（仅带贴图时）：`images[*].bufferView` 合法且数据在 BIN 内、`mimeType` 合法；`textures[*].source/sampler` 合法；`materials[*].baseColorTexture.index` 合法；每个 primitive 的 `material` 索引合法 | `verify_glb` | 贴图引用坏 → 引擎贴图丢失/报错 |
+| 11 | 蒙皮链路（仅带蒙皮时）：`skins[*].joints` 索引合法、IBM 为 MAT4 且数量匹配；`node.skin` 合法且节点有 mesh + 身份 TRS；`JOINTS_0/WEIGHTS_0` 成对、VEC4、与 POSITION 同数；权重 ∈ [0,1] 且每个顶点和为 1 | `verify_glb` | 蒙皮绑定错 → 模型炸开/权重漂移 |
 
 调用点（两处，`expect_anims` 必须是**非空 clip 数**）：
 
@@ -381,6 +407,14 @@ P1.5 起，带贴图的 sprite 路径不再依赖画家顺序：`_draw_textured`
 - **没有透明/半透明混合**：贴图仍是不透明 RGBA（alpha 只用于 sprite 边缘），玻璃/火焰这类需要 alpha blend 的材质要等材质系统扩展；
 - **没有各向异性过滤**：mip 是简单 2×2 盒式平均，极端斜视角仍可能有轻微模糊/闪烁；
 - **mipmap 金字塔按需生成**（`_tex_mips` 缓存），贴图数量多时内存会上升（每张约 +1/3）。
+
+### 8.6 蒙皮（P3）的边界
+
+- `JOINTS_0` 用 UNSIGNED_SHORT，骨骼数理论上限 65 535（实际远低于此）；超过 4 影响/顶点会被截断（取权重最大的 4 个）。
+- 只有 **线性混合蒙皮（LBS）**：极端扭转/180° 弯折会出现"糖纸"收缩；需要更高质量得换对偶四元数（导出端和 sprite 端都要改）。
+- 蒙皮节点必须身份 TRS：如果将来要把蒙皮 mesh 挂在有位移的节点上，需要在导出时把顶点烘到根空间并给节点 identity。
+- 无 morph target / 无 blend shape；面部表情这类需求不在当前范围。
+- sprite 端 CPU 蒙皮是逐顶点 Python 循环：骨骼多、顶点多时会变慢（demo 的 5 骨骼/240 顶点可忽略）；需要时可向量化或缓存骨骼矩阵。
 
 ---
 

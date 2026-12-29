@@ -104,7 +104,7 @@ python -m proc.main ra2_soviet_rhino --dirs 8 --anim
 ```powershell
 python -m proc.build_ra2          # 全部（约 4.5–5.7 s）
 python -m proc.check_symmetry     # 全部（约 1 s）
-python -m unittest discover -s tests -t .    # 70 case，约 13–18 s；几何变化会触发 golden 差异
+python -m unittest discover -s tests -t .    # 82 case，约 13–18 s；几何变化会触发 golden 差异
 ```
 
 把新单位补进 07 篇 §7 的清单表（值从 GLB 里读，不要手猜）：
@@ -319,6 +319,7 @@ anims["Walk"]["turret"] = {"ry": [(0, 0), (0.35, 4), (0.7, 0)]}    # 行进中�
 | legacy 6 单位 loop 契约双份 | `Unit.loop_anims` + `units._legacy_unit` + `LEGACY_LOOP_ANIMS`，GLB extras 与 meta.json 逐字段一致 |
 | 无贴图能力（P1） | `proc/texture.py` + `geom.Mesh.texture/uv_mode` + GLB 内嵌 PNG（`images/textures/samplers`）+ render 逐像素采样；`tools/demo_textured.py` 出对照图，Khronos 校验 errors=0 |
 | 贴图路径无 z-buffer / 最近邻 / 无描边（P1.5） | `_draw_textured` 加逐像素 z-buffer、双线性 + mipmap、过深度测试的面描边；`SS_TEXTURED=2`，单 tile 约 3.7 s；`tests/test_texture.py` 有 z-buffer/采样回归 |
+| 无骨骼蒙皮（P3） | `geom.Mesh.weights/joints` + `glb` 的 `skins/JOINTS_0/WEIGHTS_0/IBM` + `render._world_parts` 的 CPU LBS；演示 `skin_demo.py`（连续管 vs 刚性分段），Khronos 校验 errors=0 |
 
 **仍成立的问题 / 风险**：
 

@@ -12,7 +12,7 @@ import math
 import struct
 
 from . import geom, texture
-from .model import _lerp_keys, anim_extras, euler_to_quat
+from .model import _lerp_keys, anim_extras, euler_to_quat, mat_inv, node_globals
 
 CHUNK_JSON = 0x4E4F534A
 CHUNK_BIN = 0x004E4942
@@ -25,7 +25,7 @@ COMPONENT_UNSIGNED_SHORT = 5123
 MODE_TRIANGLES = 4
 UINT16_MAX = 65535
 COMPONENT_SIZE = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
-TYPE_COMPONENTS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+TYPE_COMPONENTS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 
 # 三平面 UV：1 单位（米）对应的 UV 平铺数
 UV_SCALE = 0.5
@@ -52,25 +52,6 @@ def _tri_uv(v, n):
     return (u * UV_SCALE, vv * UV_SCALE)
 
 
-def _mat_inv(m):
-    """4x4 逆（高斯-约当）。用于把零件从节点局部变换到祖先局部。"""
-    n = 4
-    a = [row[:] + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(m)]
-    for col in range(n):
-        piv = max(range(col, n), key=lambda r: abs(a[r][col]))
-        if abs(a[piv][col]) < 1e-12:
-            raise GLBError("矩阵奇异：节点 scale 含 0，无法烘焙零件")
-        a[col], a[piv] = a[piv], a[col]
-        d = a[col][col]
-        a[col] = [v / d for v in a[col]]
-        for r in range(n):
-            if r != col and a[r][col]:
-                f = a[r][col]
-                a[r] = [rv - f * cv for rv, cv in zip(a[r], a[col])]
-    return [row[n:] for row in a]
-
-
-
 def _build_geom(items, smooth_deg=30.0):
     """items=[(mesh, color, xf)] → weld + auto-smooth 后的 (pos, nrm, uv, col, idx)。
 
@@ -80,6 +61,7 @@ def _build_geom(items, smooth_deg=30.0):
     - auto-smooth：同顶点面法线按 smooth_deg 聚簇，簇内平均 → box 角锐利、球面平滑
     """
     soup_p, soup_uv, soup_c = [], [], []   # soup 顶点属性
+    soup_w = []                            # 蒙皮权重（无蒙皮时全 None）
     tris = []                              # (i0, i1, i2) 指向 soup
 
     for mesh, color, xf in items:
@@ -93,7 +75,8 @@ def _build_geom(items, smooth_deg=30.0):
                 bbox = texture.bbox_of([mat_apply(xf, v) for v in mesh.verts])
             else:
                 bbox = texture.bbox_of(mesh.verts)
-        for w, nrm, _fc, _area in geom.iter_faces(mesh, xf):
+        valid_faces = [f for f in mesh.faces if len(f) >= 3]
+        for face, (w, nrm, _fc, _area) in zip(valid_faces, geom.iter_faces(mesh, xf)):
             base = len(soup_p)
             if mesh.texture is None:
                 uvs = None
@@ -104,6 +87,7 @@ def _build_geom(items, smooth_deg=30.0):
                 soup_p.append(v)
                 soup_uv.append(_tri_uv(v, nrm) if uvs is None else uvs[i])
                 soup_c.append(cc)
+                soup_w.append(mesh.weights[face[i]] if mesh.weights is not None else None)
             for i in range(1, len(w) - 1):
                 tris.append((base, base + i, base + i + 1))
 
@@ -112,7 +96,12 @@ def _build_geom(items, smooth_deg=30.0):
         return tuple(math.floor(x * s + 0.5) for x in v)
 
     weld_id = {}
-    wpos, wuv, wcol, wtris = [], [], [], []
+    wpos, wuv, wcol, wweights, wtris = [], [], [], [], []
+
+    def _wkey(weights):
+        if weights is None:
+            return ()
+        return tuple(sorted((k, round(v, 3)) for k, v in weights.items() if v > 0))
 
     def lookup(key):
         """精确命中或 ±1 邻格命中（键边界两侧的同点归并）。"""
@@ -132,7 +121,8 @@ def _build_geom(items, smooth_deg=30.0):
     for (i0, i1, i2) in tris:
         tri = []
         for i in (i0, i1, i2):
-            key = q(soup_p[i]) + q(soup_uv[i], 100.0) + q(soup_c[i], 255.0)
+            key = (q(soup_p[i]) + q(soup_uv[i], 100.0) + q(soup_c[i], 255.0)
+                   + (_wkey(soup_w[i]),))
             wi = lookup(key)
             if wi is None:
                 wi = len(wpos)
@@ -140,6 +130,7 @@ def _build_geom(items, smooth_deg=30.0):
                 wpos.append(soup_p[i])
                 wuv.append(soup_uv[i])
                 wcol.append(soup_c[i])
+                wweights.append(soup_w[i])
             tri.append(wi)
         wtris.append(tuple(tri))
 
@@ -174,7 +165,7 @@ def _build_geom(items, smooth_deg=30.0):
                 vf_cluster[(vi, fi)] = len(clusters) - 1
     # 输出顶点：(vi, cluster) → 顶点 + 面积加权平均法线
     key_to_out = {}
-    out_p, out_n, out_uv, out_c = [], [], [], []
+    out_p, out_n, out_uv, out_c, out_w = [], [], [], [], []
     for vi, flist in enumerate(vfaces):
         ncl = 1 + max(vf_cluster[(vi, fi)] for fi in flist)
         for ci in range(ncl):
@@ -193,6 +184,7 @@ def _build_geom(items, smooth_deg=30.0):
             out_n.append((acc[0] / ln, acc[1] / ln, acc[2] / ln))
             out_uv.append(wuv[vi])
             out_c.append(wcol[vi])
+            out_w.append(wweights[vi])
     out_idx = []
     for fi, (a, b, c) in enumerate(wtris):
         out_idx.extend((key_to_out[(a, vf_cluster[(a, fi)])],
@@ -200,7 +192,7 @@ def _build_geom(items, smooth_deg=30.0):
                         key_to_out[(c, vf_cluster[(c, fi)])]))
     _require(len(out_p) < UINT16_MAX,
              f"weld 后顶点 {len(out_p)} 超 uint16 上限（{UINT16_MAX}）")
-    return out_p, out_n, out_uv, out_c, out_idx
+    return out_p, out_n, out_uv, out_c, out_idx, out_w
 
 
 def _bake_parts(unit):
@@ -214,6 +206,8 @@ def _bake_parts(unit):
     anim_nodes = set()
     for spec in unit.animations.values():
         anim_nodes.update(spec.keys())
+    skinned_nodes = {n.name for n in unit.nodes()
+                     if any(m.weights is not None for m, _c, _s in n.parts)}
 
     world = {}
     parent = {}
@@ -237,12 +231,15 @@ def _bake_parts(unit):
     assigned = {}
 
     def rec2(node):
-        target = anim_anc(node.name)
-        if target == node.name:
-            xf = None
-        else:
-            xf = mat_mul(_mat_inv(world[target]), world[node.name])
         for mesh, color, shiny in node.parts:
+            if mesh.weights is not None:
+                # P3：蒙皮网格必须留在自己的节点（身份变换），不能烘焙到祖先空间
+                assigned.setdefault(node.name, []).append((mesh, color, shiny, None))
+                continue
+            target = anim_anc(node.name)
+            if target in skinned_nodes:
+                target = node.name        # 蒙皮节点不能被塞入非蒙皮零件（node.skin 是节点级）
+            xf = None if target == node.name else mat_mul(mat_inv(world[target]), world[node.name])
             assigned.setdefault(target, []).append((mesh, color, shiny, xf))
         for c in node.children:
             rec2(c)
@@ -260,11 +257,13 @@ def _check_unique_names(names, unit_name="?"):
     _require(not dupes, f"{unit_name}: 节点名重复 {dupes[:5]}（动画会绑错节点）")
 
 
-def _primitive_key(blobs, shiny, material):
+def _primitive_key(blobs, shiny, material, skin_key=None):
     """几何字节的摘要键：碰撞概率 2^-128，比把几十 KB 字节串直接当 dict key 省内存。"""
     h = hashlib.blake2b(digest_size=16)
     for blob in blobs:
         h.update(blob)
+    if skin_key is not None:
+        h.update(b"skin:" + skin_key.encode())
     return h.digest() + bytes([1 if shiny else 0]) + struct.pack("<H", material)
 
 
@@ -346,12 +345,40 @@ def build_glb(unit) -> bytes:
         material_index[key] = idx
         return idx
 
+    # ---- P3：蒙皮（skins）----
+    # 约定：蒙皮网格必须挂在单位根节点（身份 TRS），顶点在根局部空间；
+    # inverseBindMatrices = inverse(骨骼绑定姿势世界矩阵)（列主序打包）。
+    gl_skins = []
+    skin_cache = {}
+    node_skin = {}
+    rest_globals = node_globals(unit.root)
+
+    def _skin_for(joints):
+        key = tuple(joints)
+        if key in skin_cache:
+            return skin_cache[key]
+        for j in key:
+            _require(j in index_of, f"{unit.name}: 蒙皮引用了不存在的骨骼节点 {j!r}")
+        vals = []
+        for j in key:
+            m = mat_inv(rest_globals[j])
+            for col in range(4):
+                for row in range(4):
+                    vals.append(m[row][col])       # glTF MAT4 列主序
+        view = add_view(struct.pack(f"<{len(vals)}f", *vals))   # IBM 视图不能标 ARRAY_BUFFER
+        acc = add_accessor(view, len(key), COMPONENT_FLOAT, "MAT4")
+        gl_skins.append({"joints": [index_of[j] for j in key],
+                         "inverseBindMatrices": acc,
+                         "skeleton": index_of[key[0]]})
+        skin_cache[key] = len(gl_skins) - 1
+        return skin_cache[key]
+
     # ---- mesh：静态零件已烘焙到最近可动祖先；每 (节点, 材质) 一个 primitive；
     #      同几何（如轮子）primitive 共享 accessors ----
     baked = _bake_parts(unit)
     prim_cache = {}   # geometry hash -> primitive dict
 
-    def emit_primitive(entries):
+    def emit_primitive(entries, node_name):
         """entries: [(mesh, color, shiny, xf)] → glTF primitive（accessor 级共享）。
 
         缓存键是全部属性字节的 blake2b 摘要 + 材质：同形不同色/UV/法线/贴图的几何不会错误共享。
@@ -361,15 +388,41 @@ def build_glb(unit) -> bytes:
         tex_name = entries[0][0].texture
         wrap = entries[0][0].uv_wrap
         material = material_for(shiny, tex_name, wrap)
-        pos, nrm, uv, col, idx = _build_geom([(m, c, xf) for m, c, _s, xf in entries])
-        blobs = (
+        skinned = [m for m, _c, _s, _xf in entries if m.weights is not None]
+        _require(len(skinned) in (0, len(entries)),
+                 f"{unit.name}/{node_name}: 同一 primitive 不能混合蒙皮/非蒙皮零件")
+        joints = entries[0][0].joints
+        if skinned:
+            _require(all(m.joints == joints for m in skinned),
+                     f"{unit.name}/{node_name}: 同一 primitive 的骨骼集合不一致")
+            _require(joints, f"{unit.name}/{node_name}: 蒙皮网格缺少 joints")
+        pos, nrm, uv, col, idx, out_w = _build_geom(
+            [(m, c, xf) for m, c, _s, xf in entries])
+        blobs = [
             struct.pack(f"<{len(pos) * 3}f", *[c for p in pos for c in p]),
             struct.pack(f"<{len(nrm) * 3}f", *[c for p in nrm for c in p]),
             struct.pack(f"<{len(uv) * 2}f", *[c for p in uv for c in p]),
             struct.pack(f"<{len(col) * 3}f", *[c for rgb in col for c in rgb]),
             struct.pack(f"<{len(idx)}H", *idx),
-        )
-        key = _primitive_key(blobs, shiny, material)
+        ]
+        j_rows = w_rows = None
+        if skinned:
+            j_index = {name: i for i, name in enumerate(joints)}
+            j_rows, w_rows = [], []
+            for weights in out_w:
+                items = sorted(((j_index[k], w) for k, w in weights.items() if w > 0),
+                               key=lambda t: (-t[1], t[0]))[:4]
+                js, ws = [0, 0, 0, 0], [0.0, 0.0, 0.0, 0.0]
+                for k, (ji, w) in enumerate(items):
+                    js[k], ws[k] = ji, w
+                _require(abs(sum(ws) - 1.0) < 1e-3,
+                         f"{unit.name}/{node_name}: 顶点权重和 {sum(ws):.4f} != 1")
+                j_rows.extend(js)
+                w_rows.extend(ws)
+            blobs.append(struct.pack(f"<{len(j_rows)}H", *j_rows))
+            blobs.append(struct.pack(f"<{len(w_rows)}f", *w_rows))
+        key = _primitive_key(blobs, shiny, material,
+                             skin_key=repr(tuple(joints)) if skinned else None)
         if key in prim_cache:
             return prim_cache[key]
         pmin = [min(p[i] for p in pos) for i in range(3)]
@@ -384,9 +437,16 @@ def build_glb(unit) -> bytes:
         a_uv = add_accessor(v_uv, len(uv), COMPONENT_FLOAT, "VEC2")
         a_col = add_accessor(v_col, len(col), COMPONENT_FLOAT, "VEC3")
         a_idx = add_accessor(v_idx, len(idx), COMPONENT_UNSIGNED_SHORT, "SCALAR")
+        attrs = {"POSITION": a_pos, "NORMAL": a_nrm,
+                 "TEXCOORD_0": a_uv, "COLOR_0": a_col}
+        if skinned:
+            v_j = add_view(blobs[5], TARGET_ARRAY_BUFFER)
+            v_w = add_view(blobs[6], TARGET_ARRAY_BUFFER)
+            attrs["JOINTS_0"] = add_accessor(v_j, len(pos), COMPONENT_UNSIGNED_SHORT, "VEC4")
+            attrs["WEIGHTS_0"] = add_accessor(v_w, len(pos), COMPONENT_FLOAT, "VEC4")
+            node_skin[node_name] = _skin_for(joints)
         prim = {
-            "attributes": {"POSITION": a_pos, "NORMAL": a_nrm,
-                           "TEXCOORD_0": a_uv, "COLOR_0": a_col},
+            "attributes": attrs,
             "indices": a_idx, "material": material, "mode": MODE_TRIANGLES,
         }
         prim_cache[key] = prim
@@ -413,9 +473,14 @@ def build_glb(unit) -> bytes:
             grp = [e for e in entries
                    if e[2] == shiny and e[0].texture == tex_name and e[0].uv_wrap == wrap]
             if grp:
-                prims.append(emit_primitive(grp))
+                prims.append(emit_primitive(grp, n.name))
         if prims:
             node_prims[n.name] = prims
+        if n.name in node_skin:
+            # glTF 规定蒙皮网格节点的 transform 被忽略；这里强制身份 TRS，避免语义歧义
+            _require(list(n.pos) == [0.0, 0.0, 0.0] and list(n.rot) == [0.0, 0.0, 0.0]
+                     and list(n.scale) == [1.0, 1.0, 1.0],
+                     f"{unit.name}/{n.name}: 蒙皮网格必须挂在身份 TRS 节点（pos/rot/scale 全默认）")
 
     # 节点：mesh 只挂到有几何的节点；空节点（挂点）保留层级
     for n in nodes:
@@ -432,6 +497,8 @@ def build_glb(unit) -> bytes:
         if prims:
             gl_meshes.append({"name": n.name, "primitives": prims})
             gn["mesh"] = len(gl_meshes) - 1
+        if n.name in node_skin:
+            gn["skin"] = node_skin[n.name]
         gl_nodes.append(gn)
 
     # 动画：同节点同 path 只允许一条 channel；rx/ry/rz 合并为单条 quaternion rotation；
@@ -545,6 +612,8 @@ def build_glb(unit) -> bytes:
         root["images"] = gl_images
         root["samplers"] = gl_samplers
         root["textures"] = gl_textures
+    if gl_skins:
+        root["skins"] = gl_skins
 
     json_bytes = json.dumps(root, separators=(",", ":")).encode()
     json_bytes += b" " * (-len(json_bytes) % 4)
@@ -653,6 +722,55 @@ def verify_glb(glb: bytes, expect_anims: int = 1) -> None:
         for p in m["primitives"]:
             _require(0 <= p.get("material", 0) < len(root.get("materials", [])),
                      f"primitive 材质越界（{m.get('name')}）")
+
+    # P3：蒙皮链路校验（skin.joints/IBM → node.skin → JOINTS_0/WEIGHTS_0 → 权重和）
+    skins = root.get("skins", [])
+    for si, sk in enumerate(skins):
+        joints = sk.get("joints") or []
+        _require(bool(joints), f"skin[{si}] joints 为空")
+        for j in joints:
+            _require(0 <= j < len(nodes), f"skin[{si}] joint {j} 越界")
+        _require("inverseBindMatrices" in sk, f"skin[{si}] 缺 inverseBindMatrices")
+        ibm = root["accessors"][sk["inverseBindMatrices"]]
+        _require(ibm["type"] == "MAT4" and ibm["count"] == len(joints),
+                 f"skin[{si}] inverseBindMatrices 数量/类型不对")
+        if "skeleton" in sk:
+            _require(sk["skeleton"] in joints, f"skin[{si}] skeleton 必须是 joint 之一")
+    for ni, n in enumerate(nodes):
+        if "skin" not in n:
+            continue
+        _require(0 <= n["skin"] < len(skins), f"node[{ni}] skin 索引越界")
+        _require("mesh" in n, f"node[{ni}] 有 skin 但没有 mesh")
+        _require(n.get("translation", [0, 0, 0]) == [0, 0, 0]
+                 and n.get("rotation", [0, 0, 0, 1]) == [0, 0, 0, 1]
+                 and n.get("scale", [1, 1, 1]) == [1, 1, 1],
+                 f"node[{ni}] 蒙皮网格必须是身份 TRS（glTF 会忽略其 transform）")
+
+    def _acc_floats(ai):
+        a = root["accessors"][ai]
+        bv = root["bufferViews"][a["bufferView"]]
+        start = bv["byteOffset"] + a.get("byteOffset", 0)
+        count = a["count"] * TYPE_COMPONENTS[a["type"]]
+        return struct.unpack_from(f"<{count}f", bin_chunk, start)
+
+    for m in meshes:
+        for p in m["primitives"]:
+            attrs = p["attributes"]
+            has_j, has_w = "JOINTS_0" in attrs, "WEIGHTS_0" in attrs
+            _require(has_j == has_w, f"primitive 的 JOINTS_0/WEIGHTS_0 必须成对（{m.get('name')}）")
+            if not has_j:
+                continue
+            n_pos = root["accessors"][attrs["POSITION"]]["count"]
+            for name in ("JOINTS_0", "WEIGHTS_0"):
+                acc = root["accessors"][attrs[name]]
+                _require(acc["type"] == "VEC4" and acc["count"] == n_pos,
+                         f"primitive {name} 必须 VEC4 且与 POSITION 同数（{m.get('name')}）")
+            w = _acc_floats(attrs["WEIGHTS_0"])
+            _require(all(0.0 <= v <= 1.0001 for v in w),
+                     f"primitive 权重超出 [0,1]（{m.get('name')}）")
+            for i in range(0, len(w), 4):
+                _require(abs(sum(w[i:i + 4]) - 1.0) < 2e-3,
+                         f"primitive 顶点权重和 != 1（{m.get('name')}）")
 
     anims = root.get("animations", [])
     for a in anims:

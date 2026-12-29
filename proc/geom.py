@@ -7,10 +7,11 @@ import math
 
 
 class Mesh:
-    __slots__ = ("verts", "faces", "texture", "uv_mode", "uv_scale", "uv_wrap")
+    __slots__ = ("verts", "faces", "texture", "uv_mode", "uv_scale", "uv_wrap",
+                 "weights", "joints")
 
     def __init__(self, verts, faces, *, texture=None, uv_mode="triplanar",
-                 uv_scale=1.0, uv_wrap="repeat"):
+                 uv_scale=1.0, uv_wrap="repeat", weights=None, joints=None):
         self.verts = verts          # list[(x, y, z)]
         self.faces = faces          # list[list[int]]
         # P1：可选贴图。texture 是 proc.texture.TEXTURES 的键；None = 沿用顶点色。
@@ -18,6 +19,10 @@ class Mesh:
         self.uv_mode = uv_mode      # "triplanar" | "decal"
         self.uv_scale = uv_scale
         self.uv_wrap = uv_wrap      # "repeat" | "clamp"
+        # P3：可选蒙皮。weights[i] = {joint_name: weight}，与 verts 一一对应；
+        # joints 是参与该 mesh 的骨骼节点名（顺序即导出 JOINTS_0 的索引顺序）。
+        self.weights = weights
+        self.joints = tuple(joints) if joints is not None else None
 
 
 def box(size):
@@ -188,7 +193,8 @@ def mirrored_z(mesh):
     """关于 z=0 平面镜像（反转环绕序，保持面朝外）。"""
     return Mesh([(x, y, -z) for (x, y, z) in mesh.verts], [f[::-1] for f in mesh.faces],
                 texture=mesh.texture, uv_mode=mesh.uv_mode,
-                uv_scale=mesh.uv_scale, uv_wrap=mesh.uv_wrap)
+                uv_scale=mesh.uv_scale, uv_wrap=mesh.uv_wrap,
+                weights=mesh.weights, joints=mesh.joints)
 
 
 def transformed(mesh, offset=(0, 0, 0), rot_deg=(0, 0, 0), scale=(1, 1, 1)):
@@ -197,22 +203,30 @@ def transformed(mesh, offset=(0, 0, 0), rot_deg=(0, 0, 0), scale=(1, 1, 1)):
     m = mat_trs(offset, rot_deg, scale)
     return Mesh([mat_apply(m, v) for v in mesh.verts], [list(f) for f in mesh.faces],
                 texture=mesh.texture, uv_mode=mesh.uv_mode,
-                uv_scale=mesh.uv_scale, uv_wrap=mesh.uv_wrap)
+                uv_scale=mesh.uv_scale, uv_wrap=mesh.uv_wrap,
+                weights=mesh.weights, joints=mesh.joints)
 
 
 def merge(meshes):
-    """合并多个 mesh（共享几何不再独立变换）。贴图属性全一致时保留，否则清空。"""
-    verts, faces = [], []
+    """合并多个 mesh（共享几何不再独立变换）。贴图/蒙皮属性全一致时保留，否则清空。"""
+    verts, faces, weights = [], [], []
+    skinned = all(m.weights is not None for m in meshes)
     for m in meshes:
         base = len(verts)
         verts.extend(m.verts)
         faces.extend([[base + i for i in f] for f in m.faces])
+        if skinned:
+            weights.extend(m.weights)
     attrs = [(m.texture, m.uv_mode, m.uv_scale, m.uv_wrap) for m in meshes]
     if attrs and all(a == attrs[0] for a in attrs):
         tex, mode, scale, wrap = attrs[0]
     else:
         tex, mode, scale, wrap = None, "triplanar", 1.0, "repeat"
-    return Mesh(verts, faces, texture=tex, uv_mode=mode, uv_scale=scale, uv_wrap=wrap)
+    joints = meshes[0].joints if skinned and all(m.joints == meshes[0].joints for m in meshes) else None
+    if not skinned or joints is None:
+        weights = None
+    return Mesh(verts, faces, texture=tex, uv_mode=mode, uv_scale=scale, uv_wrap=wrap,
+                weights=weights, joints=joints)
 
 
 def textured(mesh, name, *, uv_mode=None, uv_scale=None, uv_wrap=None):
@@ -222,7 +236,27 @@ def textured(mesh, name, *, uv_mode=None, uv_scale=None, uv_wrap=None):
     return Mesh(mesh.verts, mesh.faces, texture=name,
                 uv_mode=uv_mode or t.uv_mode,
                 uv_scale=t.uv_scale if uv_scale is None else uv_scale,
-                uv_wrap=uv_wrap or t.wrap)
+                uv_wrap=uv_wrap or t.wrap,
+                weights=mesh.weights, joints=mesh.joints)
+
+
+def skinned(mesh, joints, weights):
+    """给 mesh 挂蒙皮权重（返回副本）。P3 的入口。
+
+    joints: 骨骼节点名序列；weights: 与 verts 等长的 [{joint: w}, ...]，
+    每个顶点的权重会被归一化（和为 1）。
+    """
+    if len(weights) != len(mesh.verts):
+        raise ValueError(f"权重数 {len(weights)} != 顶点数 {len(mesh.verts)}")
+    norm = []
+    for w in weights:
+        total = sum(w.values())
+        if total <= 0:
+            raise ValueError("顶点权重全为 0")
+        norm.append({k: v / total for k, v in w.items() if v > 0})
+    return Mesh(mesh.verts, mesh.faces, texture=mesh.texture, uv_mode=mesh.uv_mode,
+                uv_scale=mesh.uv_scale, uv_wrap=mesh.uv_wrap,
+                weights=norm, joints=joints)
 
 
 # ========== 面法线 / 朝外校准（GLB 导出与 sprite 渲染共用的唯一实现） ==========
