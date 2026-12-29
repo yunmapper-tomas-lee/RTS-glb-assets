@@ -104,7 +104,7 @@ python -m proc.main ra2_soviet_rhino --dirs 8 --anim
 ```powershell
 python -m proc.build_ra2          # 全部（约 4.5–5.7 s）
 python -m proc.check_symmetry     # 全部（约 1 s）
-python -m unittest discover -s tests -t .    # 106 case，约 30–40 s；几何变化会触发 golden 差异
+python -m unittest discover -s tests -t .    # 108 case，约 30–40 s；几何变化会触发 golden 差异
 ```
 
 把新单位补进 07 篇 §7 的清单表（值从 GLB 里读，不要手猜）：
@@ -323,6 +323,7 @@ anims["Walk"]["turret"] = {"ry": [(0, 0), (0.35, 4), (0.7, 0)]}    # 行进中�
 | 蒙皮未落到真实单位（P3 落地） | `skinned_units.py`：GI / 狗 的"刚性躯干 + 蒙皮腿"变体（根节点承载蒙皮、原根动画/刚性件挪到 `rig` 子节点），不注册进 59 单位；Khronos 0 error / 0 warning，原单位 golden 不变 |
 | 蒙皮质量/性能（P3.5） | `skinning.py` 向量化 LBS + DQS（sprite 可选 `skinning_mode="dqs"`）；`ik.py` 脚部贴地 IK；蒙皮 UV 锚绑定姿势；`--jobs` 多进程出图（与单进程逐字节一致）；demo 见 `generated/p35/` |
 | 手部/足部 IK 与更多单位蒙皮（P3.6） | 3D 两骨骼 IK（肩肘 3 自由度）实现 GI 双手握枪；腿加 ankle 骨 + planted-foot（支撑相不滑步、脚掌水平）+ rig 下沉；squid 6 触手连续蒙皮（12 joints）；三个变体 GLB Khronos 0/0 |
+| 精确握把 / 三段触手 / 脚底双点（P3.7） | 枪节点 + `grip_rear/grip_front` 挂点直接作为手 IK 目标，hand 下加 3 根手指骨并在 Fire 收拢；squid 触手升为 arm→elbow→tip 三段（18 joints）带相位行波；脚掌改平底盒，支撑相脚跟/脚尖双点同时贴地（单测） |
 | **CI 在 Ubuntu 上 golden 全红** | Windows/Linux `sin/cos` 差 1 ulp → GLB 字节漂移。`proc/dmath.py`（纯四则运算三角函数）+ `model.quantize()` 1e-6 量化；重新生成 59 GLB/golden；`tests/test_determinism.py` 用 1 ulp 扰动回归。另修 `tools/validate_glb.mjs` 的 ESM `require` 与 `.tools/node_modules` 解析 |
 
 **仍成立的问题 / 风险**：

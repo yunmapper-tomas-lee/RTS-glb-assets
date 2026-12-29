@@ -66,6 +66,15 @@ class SkinnedUnitGLB(unittest.TestCase):
             self.assertEqual(n0.get("rotation", [0, 0, 0, 1]), [0, 0, 0, 1])
             self.assertEqual(n0.get("scale", [1, 1, 1]), [1, 1, 1])
 
+    def test_grip_nodes_and_finger_bones(self):
+        unit = SKINNED_BUILDERS["ra2_allies_gi_skinned"]()
+        names = [n.name for n in unit.nodes()]
+        for name in ("gun", "grip_rear", "grip_front", "hand_l", "finger_l_0"):
+            self.assertIn(name, names)
+        for side in ("l", "r"):
+            self.assertIn(f"finger_{side}_2", names)
+            self.assertIn(f"finger_{side}_0", unit.animations["Fire"])
+
     def test_mixed_rigid_and_skinned_parts(self):
         for name in SKINNED_BUILDERS:
             unit = SKINNED_BUILDERS[name]()

@@ -172,25 +172,23 @@ def _finish_skin(root, tubes, joints, color):
     return mesh
 
 
-def _leg_chain(root, leg_name, knee_name, ankle_name, hip, knee, ankle, r0, r1):
-    """hip → knee → ankle 骨骼 + 连续蒙皮管；脚掌刚性挂在 ankle 上。"""
+def _leg_chain(root, leg_name, knee_name, ankle_name, hip, knee, ankle, r0, r1,
+               foot_size=(0.19, 0.05, 0.13), foot_y=-0.055):
+    """hip → knee → ankle 骨骼 + 连续蒙皮管；平底脚掌刚性挂在 ankle 上（鞋尖不再翘）。"""
     leg = _find(root, leg_name)
-    old_foot = None
-    for mesh, color, shiny in leg.parts:
-        if color == RUBBER:
-            old_foot = (mesh, color, shiny)
     leg.parts = []
     knee_node = leg.add(Node(knee_name, pos=(0.0, -(hip[1] - knee[1]), 0.0)))
     ankle_node = knee_node.add(Node(ankle_name, pos=(0.0, -(knee[1] - ankle[1]), 0.0)))
-    if old_foot is not None:
-        foot = geom.transformed(old_foot[0], (0.0, hip[1] - ankle[1], 0.0))
-        ankle_node.part(foot, old_foot[1], old_foot[2])
+    sole = geom.transformed(geom.box(foot_size), (0.035, foot_y, 0.0))
+    ankle_node.part(sole, RUBBER)
     samples = _limb_samples(hip, knee, ankle, leg_name, knee_name, r0, r1)
     return _tube(*samples)
 
 
 def _arm_chain(root, arm_name, elbow_name, shoulder, elbow, wrist, r0, r1):
-    """shoulder → elbow 骨骼 + 连续蒙皮管；手掌刚性挂在 elbow 上。"""
+    """shoulder → elbow 骨骼 + 连续蒙皮管；手掌/手指刚性挂在 wrist 的 hand 节点上。"""
+    side = arm_name.rsplit("_", 1)[-1]
+    hand_name = f"hand_{side}"
     arm = _find(root, arm_name)
     old_hand = None
     for mesh, color, shiny in arm.parts:
@@ -198,11 +196,17 @@ def _arm_chain(root, arm_name, elbow_name, shoulder, elbow, wrist, r0, r1):
             old_hand = (mesh, color, shiny)
     arm.parts = []
     elbow_node = arm.add(Node(elbow_name, pos=(0.0, -(shoulder[1] - elbow[1]), 0.0)))
+    hand = elbow_node.add(Node(hand_name, pos=(0.0, -(elbow[1] - wrist[1]), 0.0)))
     if old_hand is not None:
-        hand = geom.transformed(old_hand[0], (0.0, shoulder[1] - elbow[1], 0.0))
-        elbow_node.part(hand, old_hand[1], old_hand[2])
+        hand.part(geom.transformed(old_hand[0], (0.0, shoulder[1] - wrist[1], 0.0)),
+                  old_hand[1], old_hand[2])
+    fingers = []
+    for k, zoff in enumerate((-0.032, 0.0, 0.032)):
+        f = hand.add(Node(f"finger_{side}_{k}", pos=(0.02, -0.055, zoff)))
+        f.part(geom.box((0.032, 0.09, 0.024)), (208, 160, 128))
+        fingers.append(f.name)
     samples = _limb_samples(shoulder, elbow, wrist, arm_name, elbow_name, r0, r1)
-    return _tube(*samples)
+    return _tube(*samples), hand_name, fingers
 
 
 def _skinned_legs(unit, legs, knee_suffix, colors, r0, r1):
@@ -234,7 +238,11 @@ def build_gi_skinned(ik=True, hand_ik=True):
     """GI 变体：躯干/头/枪刚性；双腿 + 双臂连续蒙皮；脚部 planted-foot IK、Fire 双手握枪 IK。"""
     base = RA2_BUILDERS["ra2_allies_gi"]()
     root = _to_rig(base)
-    leg_tubes, arm_tubes, joints = [], [], []
+    rig = _find(root, "rig")
+    gun = rig.add(Node("gun", pos=(0.28, 1.08, 0.12)))
+    gun.add(Node("grip_rear", pos=(-0.18, -0.04, 0.0)))
+    gun.add(Node("grip_front", pos=(0.07, -0.04, 0.0)))
+    leg_tubes, arm_tubes, joints, fingers = [], [], [], []
     legs = []
     for side, sgn in (("l", 1), ("r", -1)):
         z = sgn * 0.095
@@ -248,8 +256,10 @@ def build_gi_skinned(ik=True, hand_ik=True):
         z = sgn * 0.235
         shoulder, elbow, wrist = (0.0, 1.32, z), (0.0, 1.10, z), (0.0, 0.82, z)
         elbow_name = f"arm_{side}_elbow"
-        arm_tubes.append(_arm_chain(root, f"arm_{side}", elbow_name,
-                                    shoulder, elbow, wrist, 0.058, 0.045))
+        tube, _hand, fs = _arm_chain(root, f"arm_{side}", elbow_name,
+                                     shoulder, elbow, wrist, 0.058, 0.045)
+        arm_tubes.append(tube)
+        fingers.extend(fs)
         joints.extend([f"arm_{side}", elbow_name])
     _finish_skin(root, leg_tubes, joints, A_DARK)
     _finish_skin(root, arm_tubes, joints, GREEN)
@@ -263,13 +273,21 @@ def build_gi_skinned(ik=True, hand_ik=True):
         _dip_rig(unit, "Idle", 0.005)
         chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", 0.0 if s == "l" else math.pi)
                   for s in ("l", "r")]
-        bake_foot_ik(unit, chains, ground_y=0.055, stride=0.09, lift=0.07)
+        bake_foot_ik(unit, chains, ground_y=0.08, stride=0.09, lift=0.07)
     if hand_ik:
         from .ik import bake_hand_ik
-        grips = [("arm_l", "arm_l_elbow", (0.0, 0.82, 0.235), (0.38, 1.04, 0.12)),
-                 ("arm_r", "arm_r_elbow", (0.0, 0.82, -0.235), (0.06, 1.04, 0.12))]
+        from .model import node_globals
+        bind = node_globals(root)
+
+        def _pt(name):
+            m = bind[name]
+            return (m[0][3], m[1][3], m[2][3])
+        grips = [("arm_l", "arm_l_elbow", _pt("hand_l"), _pt("grip_front")),
+                 ("arm_r", "arm_r_elbow", _pt("hand_r"), _pt("grip_rear"))]
         bake_hand_ik(unit, grips, anim="Fire",
                      poles=[(0.0, 0.4, 1.0), (0.0, 0.4, -1.0)])
+        for name in fingers:                        # Fire 时手指收拢
+            unit.animations["Fire"][name] = {"rx": [(0.0, -70), (0.3, -70)]}
     return unit
 
 
@@ -285,7 +303,8 @@ def build_dog_skinned(ik=True):
         legs.append((f"leg_{side}", hip, knee, ankle))
         knee_name, ankle_name = f"leg_{side}_knee", f"leg_{side}_ankle"
         tubes.append(_leg_chain(root, f"leg_{side}", knee_name, ankle_name,
-                                hip, knee, ankle, 0.065, 0.045))
+                                hip, knee, ankle, 0.065, 0.045,
+                                foot_size=(0.16, 0.045, 0.11), foot_y=-0.045))
         joints.extend([f"leg_{side}", knee_name])
     _finish_skin(root, tubes, joints, S_BODY)
 
@@ -299,7 +318,7 @@ def build_dog_skinned(ik=True):
         phases = {"fl": 0.0, "br": 0.0, "fr": math.pi, "bl": math.pi}   # 对角小跑
         chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", phases[s])
                   for s in phases]
-        bake_foot_ik(unit, chains, ground_y=0.05, stride=0.10, lift=0.06)
+        bake_foot_ik(unit, chains, ground_y=0.068, stride=0.10, lift=0.06)
     return unit
 
 

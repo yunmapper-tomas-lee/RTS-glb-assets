@@ -91,7 +91,7 @@ python -m unittest discover -s tests -t .
 redelert-assets/
 ├─ units/                          # 【外部参考】单位照片，命名 = 单位名（当前仓库/工作区未包含）
 ├─ proc/                           # 生成器源码（本目录）
-│  ├─ __init__.py        (58 行)   # 全局约定速查（坐标/命名/三轨契约/sprites/几何）—— 改代码前先读
+│  ├─ __init__.py        (59 行)   # 全局约定速查（坐标/命名/三轨契约/sprites/几何）—— 改代码前先读
 │  ├─ rts.py            (129 行)   # ★RTS 契约层：finalize/infer_meta/infer_unit_type/normalize_walk/
 │  │                               #   fire_auto + SPEED_BY_TYPE/CYCLE_DISTANCE_BY_TYPE/WALK_DURATION/ContractError
 │  ├─ geom.py           (315 行)   # 8 原语 + transformed/mirrored_z/merge + 共享面内核
@@ -109,13 +109,13 @@ redelert-assets/
 │  ├─ skinning.py       (135 行)   # P3.5：向量化 LBS / DQS（对偶四元数）蒙皮
 │  ├─ ik.py             (226 行)    # P3.5：两骨骼解析 IK（脚/手贴地，烘焙进动画）
 │  ├─ skin_demo.py      (145 行)   # P3 对照演示：连续蒙皮管 vs 刚性分段（不注册）
-│  ├─ skinned_units.py  (309 行)   # P3 落地：GI/狗 的"刚性躯干+蒙皮四肢"变体（不注册）
-│  ├─ skinned_squid.py  (60 行)    # P3.6：squid 6 条触手蒙皮（不注册）   # P1 对照演示：同几何 grizzly + 贴图（不注册进 59 单位）
+│  ├─ skinned_units.py  (328 行)   # P3 落地：GI/狗 的"刚性躯干+蒙皮四肢"变体（不注册）
+│  ├─ skinned_squid.py  (75 行)    # P3.6：squid 6 条触手蒙皮（不注册）   # P1 对照演示：同几何 grizzly + 贴图（不注册进 59 单位）
 │  ├─ main.py           (209 行)   # 批处理入口：GLB + N 向 sprite + meta.json (+ --anim 序列图)
 │  ├─ build_ra2.py       (78 行)   # 只出 GLB 的入口 + RTS 合规门禁 check_rts
 │  ├─ check_symmetry.py (103 行)   # z=0 镜像对称审计
 │  └─ docs/                        # ← 本目录
-├─ tests/                          # 106 个 unittest case（零依赖，兼容 pytest）+ golden/glb_sha256.json
+├─ tests/                          # 108 个 unittest case（零依赖，兼容 pytest）+ golden/glb_sha256.json
 ├─ tools/
 │  ├─ validate_glb.mjs             # 可选：Khronos glTF-Validator 外部校验（node 脚本，不进 Python 管线）
 │  ├─ demo_textured.py             # P1 对照：生成 generated/demo_textured/ 的 GLB 与对照图

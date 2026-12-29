@@ -384,8 +384,8 @@ unit = finalize("...", root, anims)       # 与普通单位同一套流程
 ### 7.3 P3.6：手部 IK、planted foot、squid 触手
 
 - **3D 两骨骼 IK**（`ik.solve_two_bone_3d`）：先在“肩—目标—pole”平面内用余弦定理解出肘位，再构造完整肩旋转矩阵（局部 x = 铰链法向、局部 -y = 上臂方向）并反解 `rx/ry/rz`。若只用 `rx/rz`（2 自由度），前臂会因缺少绕上臂的 roll 而到不了目标。
-- **双手握枪**：GI 的 `Fire` 里把 `arm_l/arm_r` 与 `arm_l_elbow/arm_r_elbow` 写成常量关键帧，目标取枪身前/后握点（绑定空间），腕部误差 <1e-3（单测）。
-- **脚踝骨骼 + planted foot**：腿链变成 hip→knee→ankle，脚掌刚性挂 ankle；`bake_foot_ik` 对左右腿用相差 π 的相位：支撑相脚踝固定在 `(base_z, ground_y)` 不滑步，摆动相抬脚并前后摆；ankle 本地 `rx = -(hip+knee)` 让脚掌保持水平。
+- **精确握把**：GI 的 `rig` 下新增 `gun` 节点 + `grip_rear/grip_front` 挂点，手 IK 的 target 直接取挂点的绑定世界坐标（不再写死数字）；`hand_*` 节点下挂 3 根 `finger_*` 骨，Fire 时三指 `rx=-70°` 收拢。腕部命中误差 <1e-3（单测）。
+- **脚踝骨骼 + planted foot**：腿链 hip→knee→ankle，脚掌改为**平底盒**并刚性挂 ankle；`bake_foot_ik` 左右腿相位差 π：支撑相脚踝固定在 `(base_z, ground_y)` 不滑步，摆动相抬脚+前后摆；ankle 本地 `rx = -(hip+knee)` 让脚底水平。脚底前后两点（heel/toe）在支撑相同时贴地（单测 <1e-3）。
 - **rig 下沉**：原 Walk 的 root 抬升会使髋到脚的距离超过腿长（IK 不可达），变体把 `rig` 的 `ty` 改成小幅下沉（GI 12mm、狗 20mm）。
-- **squid 触手**：6 条 arm 各加一根 elbow 骨，连续管权重 arm→elbow；全部合并为 1 个 skin（12 joints），身体/头仍刚性；Idle 给肘部加行波 `rz`。
+- **squid 三段触手**：6 条 arm 各加 elbow + tip 骨（共 18 joints），连续管 arm→elbow→tip；Idle 给 elbow/tip 加带相位差的行波，触手末端摆动更丰富。
 - 产物：`python tools/demo_skinned_units.py` → `generated/skinned_units/{compare_gi,compare_dog,compare_squid,walk_*,hands_gi_fire}.png` 与三个 GLB（Khronos 0/0）。

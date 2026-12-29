@@ -96,12 +96,13 @@ class FootIK(unittest.TestCase):
         self.assertAlmostEqual(ank[2], target[2], places=3)
 
     def test_hand_ik_reaches_weapon(self):
-        from proc.model import mat_apply, node_globals, sample_anim
+        from proc.model import node_globals, sample_anim
         unit = build_gi_skinned()
-        pose = sample_anim(unit, "Fire", 0.0)
-        globs = node_globals(unit.root, pose)
-        for side, target in (("l", (0.38, 1.04, 0.12)), ("r", (0.06, 1.04, 0.12))):
-            wrist = mat_apply(globs[f"arm_{side}_elbow"], (0, -0.28, 0))
+        bind = node_globals(unit.root)
+        globs = node_globals(unit.root, sample_anim(unit, "Fire", 0.0))
+        for side, grip in (("l", "grip_front"), ("r", "grip_rear")):
+            target = tuple(bind[grip][i][3] for i in range(3))
+            wrist = tuple(globs[f"hand_{side}"][i][3] for i in range(3))
             self.assertLess(math.dist(wrist, target), 1e-3, side)
 
     def test_planted_foot_stays_in_place(self):
@@ -116,7 +117,20 @@ class FootIK(unittest.TestCase):
             zs.append(g[2][3])
             ys.append(g[1][3])
         self.assertLess(max(zs) - min(zs), 1e-3)
-        self.assertLess(max(abs(y - 0.055) for y in ys), 1e-3)
+        self.assertLess(max(abs(y - 0.08) for y in ys), 1e-3)
+
+    def test_sole_heel_and_toe_touch_ground(self):
+        """平底脚掌双点约束：支撑相脚跟/脚尖同时贴地。"""
+        from proc.model import mat_apply, node_globals, sample_anim
+        unit = build_gi_skinned()
+        ys = {"heel": [], "toe": []}
+        for i in range(4):
+            t = 0.7 * 0.25 * i / 3
+            g = node_globals(unit.root, sample_anim(unit, "Walk", t))["leg_l_ankle"]
+            ys["heel"].append(mat_apply(g, (-0.06, -0.08, 0.0))[1])
+            ys["toe"].append(mat_apply(g, (0.13, -0.08, 0.0))[1])
+        for name, vals in ys.items():
+            self.assertLess(max(abs(y) for y in vals), 1e-3, name)
 
     def test_ik_keeps_foot_near_ground(self):
         for build in (build_gi_skinned, build_dog_skinned):
