@@ -380,3 +380,12 @@ unit = finalize("...", root, anims)       # 与普通单位同一套流程
 - **蒙皮 + 贴图**：`geom.textured(geom.skinned(...), "camo")`；sprite 端 UV 用**绑定姿势**坐标（`_world_parts` 额外返回 `uv_verts`），所以形变时贴图不会滑动。
 - **性能**：`proc/skinning.py` 向量化（numpy）；`render_dirs/anim_strip` 支持 `jobs=N` 多进程，输出与单进程逐字节一致；CLI 加 `--jobs`。
 - 对照产物：`python tools/demo_p35.py` → `generated/p35/{compare_dqs,compare_dqs_texture,textured_skinned}.png`。
+
+### 7.3 P3.6：手部 IK、planted foot、squid 触手
+
+- **3D 两骨骼 IK**（`ik.solve_two_bone_3d`）：先在“肩—目标—pole”平面内用余弦定理解出肘位，再构造完整肩旋转矩阵（局部 x = 铰链法向、局部 -y = 上臂方向）并反解 `rx/ry/rz`。若只用 `rx/rz`（2 自由度），前臂会因缺少绕上臂的 roll 而到不了目标。
+- **双手握枪**：GI 的 `Fire` 里把 `arm_l/arm_r` 与 `arm_l_elbow/arm_r_elbow` 写成常量关键帧，目标取枪身前/后握点（绑定空间），腕部误差 <1e-3（单测）。
+- **脚踝骨骼 + planted foot**：腿链变成 hip→knee→ankle，脚掌刚性挂 ankle；`bake_foot_ik` 对左右腿用相差 π 的相位：支撑相脚踝固定在 `(base_z, ground_y)` 不滑步，摆动相抬脚并前后摆；ankle 本地 `rx = -(hip+knee)` 让脚掌保持水平。
+- **rig 下沉**：原 Walk 的 root 抬升会使髋到脚的距离超过腿长（IK 不可达），变体把 `rig` 的 `ty` 改成小幅下沉（GI 12mm、狗 20mm）。
+- **squid 触手**：6 条 arm 各加一根 elbow 骨，连续管权重 arm→elbow；全部合并为 1 个 skin（12 joints），身体/头仍刚性；Idle 给肘部加行波 `rz`。
+- 产物：`python tools/demo_skinned_units.py` → `generated/skinned_units/{compare_gi,compare_dog,compare_squid,walk_*,hands_gi_fire}.png` 与三个 GLB（Khronos 0/0）。

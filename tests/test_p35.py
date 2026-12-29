@@ -95,11 +95,34 @@ class FootIK(unittest.TestCase):
         self.assertAlmostEqual(ank[1], target[1], places=3)
         self.assertAlmostEqual(ank[2], target[2], places=3)
 
+    def test_hand_ik_reaches_weapon(self):
+        from proc.model import mat_apply, node_globals, sample_anim
+        unit = build_gi_skinned()
+        pose = sample_anim(unit, "Fire", 0.0)
+        globs = node_globals(unit.root, pose)
+        for side, target in (("l", (0.38, 1.04, 0.12)), ("r", (0.06, 1.04, 0.12))):
+            wrist = mat_apply(globs[f"arm_{side}_elbow"], (0, -0.28, 0))
+            self.assertLess(math.dist(wrist, target), 1e-3, side)
+
+    def test_planted_foot_stays_in_place(self):
+        from proc.model import node_globals, sample_anim
+        unit = build_gi_skinned()
+        dur = max(k[-1][0] for spec in unit.animations["Walk"].values() for k in spec.values())
+        zs, ys = [], []
+        for i in range(4):                       # 左腿支撑相：phase < π
+            t = dur * 0.25 * i / 3
+            globs = node_globals(unit.root, sample_anim(unit, "Walk", t))
+            g = globs["leg_l_ankle"]
+            zs.append(g[2][3])
+            ys.append(g[1][3])
+        self.assertLess(max(zs) - min(zs), 1e-3)
+        self.assertLess(max(abs(y - 0.055) for y in ys), 1e-3)
+
     def test_ik_keeps_foot_near_ground(self):
         for build in (build_gi_skinned, build_dog_skinned):
             for ik in (True, False):
                 unit = build(ik=ik)
-                knee_names = {n.name for n in unit.nodes() if n.name.endswith("_knee")}
+                knee_names = {n.name for n in unit.nodes() if n.name.endswith("_ankle")}
                 foot_meshes = {id(m) for m, _c, _s in _bone_parts(unit, knee_names)}
                 from proc.model import sample_anim
                 ys = []

@@ -38,10 +38,13 @@ class SkinnedUnitGLB(unittest.TestCase):
         unit, _glb, root = self._unit_and_root("ra2_allies_gi_skinned")
         self.assertEqual(len(root["skins"]), 1)
         sk = root["skins"][0]
-        self.assertEqual(len(sk["joints"]), 4)          # 2 legs × (hip + knee)
+        self.assertEqual(len(sk["joints"]), 8)          # 2 legs × (hip+knee) + 2 arms × (shoulder+elbow)
         self.assertEqual(root["nodes"][0]["name"], "ra2_allies_gi")
         self.assertEqual(root["nodes"][0].get("skin"), 0)
-        self.assertIn("leg_l_knee", [n["name"] for n in root["nodes"]])
+        names = [n["name"] for n in root["nodes"]]
+        self.assertIn("leg_l_knee", names)
+        self.assertIn("leg_l_ankle", names)
+        self.assertIn("arm_l_elbow", names)
         # 根节点是蒙皮 mesh 节点，不能有动画通道（否则 validator 警告 TRS 被忽略）
         root_idx = 0
         for anim in root["animations"]:

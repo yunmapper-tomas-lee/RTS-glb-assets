@@ -42,8 +42,8 @@
   蒙皮 mesh 必须挂在身份 TRS 节点（glTF 忽略该节点 transform）。
 - `render.py` 的 `_world_parts` 做 CPU LBS：`v' = Σ w · current(bone) × inverse(bind(bone)) · v`。
 - 演示：`python tools/demo_skin.py` → `generated/skin_demo/`（连续蒙皮 vs 刚性分段）。
-- 落地：`proc/skinned_units.py` 在 GI/狗 上做"刚性躯干 + 蒙皮腿"变体（不注册进 59 单位）；
-  `python tools/demo_skinned_units.py` → `generated/skinned_units/`。
+- 落地：`proc/skinned_units.py` 在 GI/狗 上做"刚性躯干 + 蒙皮四肢"变体；`proc/skinned_squid.py`
+  做 squid 6 触手蒙皮（均不注册进 59 单位）；`python tools/demo_skinned_units.py` → `generated/skinned_units/`。
 
 ## 蒙皮质量（P3.5）
 - `proc/skinning.py`：向量化 LBS / DQS；sprite 可 `skinning_mode="dqs"`（GLB 仍只导出 LBS）。

@@ -13,7 +13,7 @@ import math
 
 from . import geom
 from .model import Node, Unit
-from .ra2_units import A_DARK, RUBBER, S_BODY, RA2_BUILDERS
+from .ra2_units import A_DARK, GREEN, RUBBER, S_BODY, RA2_BUILDERS
 
 
 def _sub(a, b):
@@ -145,29 +145,11 @@ def _limb_samples(hip, knee, ankle, hip_bone, knee_bone, r0, r1, per_seg=2):
     return pts, wts, radii
 
 
-def _leg_chain(root, leg_name, knee_name, hip, knee, ankle, colors, r0, r1):
-    """把一条刚性腿改成：hip 骨骼 → knee 骨骼 + 连续蒙皮管 + 刚性脚掌。"""
-    leg = _find(root, leg_name)
-    old_foot = None
-    for mesh, color, shiny in leg.parts:
-        if color == RUBBER:                # 保留原来的脚掌（刚性）
-            old_foot = (mesh, color, shiny)
-    leg.parts = []
-    knee_node = leg.add(Node(knee_name, pos=(0.0, -(hip[1] - knee[1]), 0.0)))
-    if old_foot is not None:
-        foot = old_foot[0]
-        # 原脚掌是相对 hip 的局部坐标；改成相对 knee：v_knee = v_hip + (hip - knee)
-        foot = geom.transformed(foot, (0.0, hip[1] - knee[1], 0.0))
-        knee_node.part(foot, old_foot[1], old_foot[2])
-    samples = _limb_samples(hip, knee, ankle, leg_name, knee_name, r0, r1)
-    tube = _tube(*samples)
-    return tube
-
-
-def _skinned_legs(unit, legs, knee_suffix, colors, r0, r1):
+def _to_rig(unit):
+    """把原根节点的动画/刚性零件/骨骼挪到子节点 rig，根只留蒙皮 mesh。"""
     root = unit.root
-    # glTF/validator：蒙皮 mesh 必须在场景根节点，且根节点不能被动画（否则父/自身 transform 会被忽略）。
-    # 所以把原来的根动画/刚性躯干/骨骼全部挪到子节点 rig，根只留蒙皮 mesh。
+    if any(c.name == "rig" for c in root.children):
+        return root
     rig = Node("rig")
     for c in list(root.children):
         root.children.remove(c)
@@ -181,69 +163,142 @@ def _skinned_legs(unit, legs, knee_suffix, colors, r0, r1):
     for spec in unit.animations.values():
         if old_root_name in spec:
             spec["rig"] = spec.pop(old_root_name)
+    return root
 
-    joints = []
-    tubes = []
+
+def _finish_skin(root, tubes, joints, color):
+    mesh = _combine(tubes, tuple(joints))
+    root.part(mesh, color)
+    return mesh
+
+
+def _leg_chain(root, leg_name, knee_name, ankle_name, hip, knee, ankle, r0, r1):
+    """hip → knee → ankle 骨骼 + 连续蒙皮管；脚掌刚性挂在 ankle 上。"""
+    leg = _find(root, leg_name)
+    old_foot = None
+    for mesh, color, shiny in leg.parts:
+        if color == RUBBER:
+            old_foot = (mesh, color, shiny)
+    leg.parts = []
+    knee_node = leg.add(Node(knee_name, pos=(0.0, -(hip[1] - knee[1]), 0.0)))
+    ankle_node = knee_node.add(Node(ankle_name, pos=(0.0, -(knee[1] - ankle[1]), 0.0)))
+    if old_foot is not None:
+        foot = geom.transformed(old_foot[0], (0.0, hip[1] - ankle[1], 0.0))
+        ankle_node.part(foot, old_foot[1], old_foot[2])
+    samples = _limb_samples(hip, knee, ankle, leg_name, knee_name, r0, r1)
+    return _tube(*samples)
+
+
+def _arm_chain(root, arm_name, elbow_name, shoulder, elbow, wrist, r0, r1):
+    """shoulder → elbow 骨骼 + 连续蒙皮管；手掌刚性挂在 elbow 上。"""
+    arm = _find(root, arm_name)
+    old_hand = None
+    for mesh, color, shiny in arm.parts:
+        if color == (208, 160, 128):          # SKIN：保留手掌（刚性）
+            old_hand = (mesh, color, shiny)
+    arm.parts = []
+    elbow_node = arm.add(Node(elbow_name, pos=(0.0, -(shoulder[1] - elbow[1]), 0.0)))
+    if old_hand is not None:
+        hand = geom.transformed(old_hand[0], (0.0, shoulder[1] - elbow[1], 0.0))
+        elbow_node.part(hand, old_hand[1], old_hand[2])
+    samples = _limb_samples(shoulder, elbow, wrist, arm_name, elbow_name, r0, r1)
+    return _tube(*samples)
+
+
+def _skinned_legs(unit, legs, knee_suffix, colors, r0, r1):
+    """兼容旧调用：只做腿（返回 joints，方便测试/演示）。"""
+    root = _to_rig(unit)
+    joints, tubes = [], []
     for leg_name, hip, knee, ankle in legs:
         knee_name = f"{leg_name}_{knee_suffix}"
-        tubes.append(_leg_chain(root, leg_name, knee_name, hip, knee, ankle, colors, r0, r1))
+        ankle_name = f"{leg_name}_ankle"
+        tubes.append(_leg_chain(root, leg_name, knee_name, ankle_name, hip, knee, ankle, r0, r1))
         joints.extend([leg_name, knee_name])
-    mesh = _combine(tubes, tuple(joints))
-    root.part(mesh, colors)          # 根节点 = 蒙皮 mesh 所在节点（身份 TRS，且无动画）
+    _finish_skin(root, tubes, joints, colors)
     return joints
 
 
-def build_gi_skinned(ik=True):
-    """GI 变体：躯干/头/手臂/枪刚性，双腿连续蒙皮（髋+膝）；默认烘焙脚部 IK。"""
+def _dip_rig(unit, anim, dip):
+    """把原 root 的抬升 bob 改成下沉：腿长有限，髋部上抬会让脚无法贴地（IK 不可达）。"""
+    spec = unit.animations.get(anim)
+    if not spec or "rig" not in spec:
+        return
+    keys = spec["rig"].get("ty")
+    if not keys:
+        return
+    dur = keys[-1][0]
+    spec["rig"]["ty"] = [(0.0, 0.0), (round(dur / 2, 4), -dip), (dur, 0.0)]
+
+
+def build_gi_skinned(ik=True, hand_ik=True):
+    """GI 变体：躯干/头/枪刚性；双腿 + 双臂连续蒙皮；脚部 planted-foot IK、Fire 双手握枪 IK。"""
     base = RA2_BUILDERS["ra2_allies_gi"]()
-    root = base.root
+    root = _to_rig(base)
+    leg_tubes, arm_tubes, joints = [], [], []
     legs = []
     for side, sgn in (("l", 1), ("r", -1)):
         z = sgn * 0.095
-        hip = (0.0, 0.78, z)
-        knee = (0.0, 0.40, z)
-        ankle = (0.0, 0.05, z)
+        hip, knee, ankle = (0.0, 0.78, z), (0.0, 0.40, z), (0.0, 0.05, z)
         legs.append((f"leg_{side}", hip, knee, ankle))
-    joints = _skinned_legs(base, legs, "knee", A_DARK, 0.075, 0.05)
+        knee_name, ankle_name = f"leg_{side}_knee", f"leg_{side}_ankle"
+        leg_tubes.append(_leg_chain(root, f"leg_{side}", knee_name, ankle_name,
+                                    hip, knee, ankle, 0.075, 0.05))
+        joints.extend([f"leg_{side}", knee_name])
+    for side, sgn in (("l", 1), ("r", -1)):
+        z = sgn * 0.235
+        shoulder, elbow, wrist = (0.0, 1.32, z), (0.0, 1.10, z), (0.0, 0.82, z)
+        elbow_name = f"arm_{side}_elbow"
+        arm_tubes.append(_arm_chain(root, f"arm_{side}", elbow_name,
+                                    shoulder, elbow, wrist, 0.058, 0.045))
+        joints.extend([f"arm_{side}", elbow_name])
+    _finish_skin(root, leg_tubes, joints, A_DARK)
+    _finish_skin(root, arm_tubes, joints, GREEN)
 
     anims = copy.deepcopy(base.animations)
-    for side in ("l", "r"):
-        anims["Walk"][f"leg_{side}_knee"] = {
-            "rx": [(0.0, -6), (0.175, -38), (0.35, -6), (0.525, -38), (0.7, -6)]}
     unit = Unit("ra2_allies_gi_skinned", root, anims,
                 meta=base.meta, loop_anims=base.loop_anims)
     if ik:
         from .ik import bake_foot_ik
-        chains = [(f"leg_{s}", f"leg_{s}_knee", (0.0, 0.05, sgn * 0.095))
-                  for s, sgn in (("l", 1), ("r", -1))]
-        bake_foot_ik(unit, chains, ground_y=0.055, stride=0.10, lift=0.08)
+        _dip_rig(unit, "Walk", 0.012)
+        _dip_rig(unit, "Idle", 0.005)
+        chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", 0.0 if s == "l" else math.pi)
+                  for s in ("l", "r")]
+        bake_foot_ik(unit, chains, ground_y=0.055, stride=0.09, lift=0.07)
+    if hand_ik:
+        from .ik import bake_hand_ik
+        grips = [("arm_l", "arm_l_elbow", (0.0, 0.82, 0.235), (0.38, 1.04, 0.12)),
+                 ("arm_r", "arm_r_elbow", (0.0, 0.82, -0.235), (0.06, 1.04, 0.12))]
+        bake_hand_ik(unit, grips, anim="Fire",
+                     poles=[(0.0, 0.4, 1.0), (0.0, 0.4, -1.0)])
     return unit
 
 
 def build_dog_skinned(ik=True):
-    """狗变体：身体/头/尾刚性，四条腿连续蒙皮（髋+膝）；默认烘焙脚部 IK。"""
+    """狗变体：身体/头/尾刚性，四条腿连续蒙皮（髋+膝+踝）；默认 planted-foot IK。"""
     base = RA2_BUILDERS["ra2_soviet_dog"]()
-    root = base.root
+    root = _to_rig(base)
+    tubes, joints = [], []
     legs = []
     for side, x, z in (("fl", 0.32, 0.14), ("fr", 0.32, -0.14),
                        ("bl", -0.32, 0.14), ("br", -0.32, -0.14)):
-        hip = (x, 0.54, z)
-        knee = (x, 0.28, z)
-        ankle = (x, 0.04, z)
+        hip, knee, ankle = (x, 0.54, z), (x, 0.28, z), (x, 0.04, z)
         legs.append((f"leg_{side}", hip, knee, ankle))
-    joints = _skinned_legs(base, legs, "knee", S_BODY, 0.065, 0.045)
+        knee_name, ankle_name = f"leg_{side}_knee", f"leg_{side}_ankle"
+        tubes.append(_leg_chain(root, f"leg_{side}", knee_name, ankle_name,
+                                hip, knee, ankle, 0.065, 0.045))
+        joints.extend([f"leg_{side}", knee_name])
+    _finish_skin(root, tubes, joints, S_BODY)
 
     anims = copy.deepcopy(base.animations)
-    for side in ("fl", "fr", "bl", "br"):
-        anims["Walk"][f"leg_{side}_knee"] = {
-            "rx": [(0.0, -4), (0.175, -32), (0.35, -4), (0.525, -32), (0.7, -4)]}
     unit = Unit("ra2_soviet_dog_skinned", root, anims,
                 meta=base.meta, loop_anims=base.loop_anims)
     if ik:
         from .ik import bake_foot_ik
-        chains = [(f"leg_{s}", f"leg_{s}_knee", (x, 0.04, z))
-                  for s, x, z in (("fl", 0.32, 0.14), ("fr", 0.32, -0.14),
-                                  ("bl", -0.32, 0.14), ("br", -0.32, -0.14))]
+        _dip_rig(unit, "Walk", 0.02)
+        _dip_rig(unit, "Idle", 0.008)
+        phases = {"fl": 0.0, "br": 0.0, "fr": math.pi, "bl": math.pi}   # 对角小跑
+        chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", phases[s])
+                  for s in phases]
         bake_foot_ik(unit, chains, ground_y=0.05, stride=0.10, lift=0.06)
     return unit
 

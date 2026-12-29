@@ -21,6 +21,7 @@ pytest
 | `test_texture.py` | P1：贴图确定性、UV 投影、贴图 GLB（images/textures/material 链路）、贴图渲染与 plain 的差异 | P1 |
 | `test_determinism.py` | CI 跨平台回归：注入 1 ulp libm 扰动后 GLB 字节不变（dmath + 1e-6 量化） | CI |
 | `test_skin.py` | P3：权重归一化/影响数、CPU 蒙皮（单骨骼旋转、静止姿势）、skins/JOINTS_0/WEIGHTS_0/IBM 链路、刚性对照无 skin、渲染确定性 | P3 |
+| `test_skinned_squid.py` | P3.6：squid 6 触手蒙皮（12 joints）、刚性身体+蒙皮触手混排、Idle 动效、渲染确定性 | P3.6 |
 | `test_skinned_units.py` | P3 落地：GI/狗 变体（root 承载 skin、`rig` 承接原根动画、4/8 joints）、59 注册表与原始 golden 不变、刚性+蒙皮混排、Walk 动效与渲染确定性 | P3 |
 | `test_p35.py` | P3.5：DQS 单骨骼/体积对比、向量化 LBS 与逐顶点一致性、两骨骼 IK 解算、脚底贴地、蒙皮 UV 锚绑定姿势、多进程与单进程逐字节一致 | P3.5 |
 
