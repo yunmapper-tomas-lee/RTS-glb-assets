@@ -22,7 +22,7 @@ class SquidSkinned(unittest.TestCase):
 
     def test_skin_has_six_tentacles(self):
         self.assertEqual(len(self.root["skins"]), 1)
-        self.assertEqual(len(self.root["skins"][0]["joints"]), 18)   # 6 arms × (arm+elbow+tip)
+        self.assertEqual(len(self.root["skins"][0]["joints"]), 36)   # 6 arms × 6 bones
         self.assertEqual(self.root["nodes"][0].get("skin"), 0)
 
     def test_rigid_body_and_skinned_tentacles_coexist(self):

@@ -172,15 +172,21 @@ def _finish_skin(root, tubes, joints, color):
     return mesh
 
 
+GI_SOLE = ((-0.035, -0.080, 0.0), (0.100, -0.065, 0.0))   # heel/toe 鞋底局部点（ankle 系）
+DOG_SOLE = ((-0.030, -0.065, 0.0), (0.090, -0.0525, 0.0))
+
+
 def _leg_chain(root, leg_name, knee_name, ankle_name, hip, knee, ankle, r0, r1,
-               foot_size=(0.19, 0.05, 0.13), foot_y=-0.055):
-    """hip → knee → ankle 骨骼 + 连续蒙皮管；平底脚掌刚性挂在 ankle 上（鞋尖不再翘）。"""
+               heel_size=(0.11, 0.04, 0.13), heel_center=(-0.035, -0.06, 0.0),
+               toe_center=(0.10, -0.045, 0.0), toe_size=(0.09, 0.04, 0.12)):
+    """hip → knee → ankle(+toe) 骨骼 + 连续蒙皮管；脚跟/脚尖两段鞋底挂在 ankle/toe 上。"""
     leg = _find(root, leg_name)
     leg.parts = []
     knee_node = leg.add(Node(knee_name, pos=(0.0, -(hip[1] - knee[1]), 0.0)))
     ankle_node = knee_node.add(Node(ankle_name, pos=(0.0, -(knee[1] - ankle[1]), 0.0)))
-    sole = geom.transformed(geom.box(foot_size), (0.035, foot_y, 0.0))
-    ankle_node.part(sole, RUBBER)
+    ankle_node.part(geom.transformed(geom.box(heel_size), heel_center), RUBBER)
+    toe = ankle_node.add(Node(f"{leg_name}_toe", pos=toe_center))
+    toe.part(geom.box(toe_size), RUBBER)
     samples = _limb_samples(hip, knee, ankle, leg_name, knee_name, r0, r1)
     return _tube(*samples)
 
@@ -234,14 +240,49 @@ def _dip_rig(unit, anim, dip):
     spec["rig"]["ty"] = [(0.0, 0.0), (round(dur / 2, 4), -dip), (dur, 0.0)]
 
 
+def _gun_fire_anim(unit, gun_name="gun", dur=0.3):
+    """枪的独立 Fire 动画：后坐 + 上跳，再回到静止。
+
+    注意本管线的关键帧是**绝对值**（不是相对偏移）：tx/ty 必须写成 base + 偏移。
+    """
+    node = _find(unit.root, gun_name)
+    bx, by = node.pos[0], node.pos[1]
+    unit.animations["Fire"][gun_name] = {
+        "tx": [(0.0, bx), (0.05, bx - 0.12), (0.14, bx - 0.06), (dur, bx)],
+        "ty": [(0.0, by), (0.05, by + 0.015), (0.14, by + 0.008), (dur, by)],
+        "rz": [(0.0, 0.0), (0.05, 2.5), (0.14, 1.2), (dur, 0.0)],
+    }
+
+
+def _gun_reload_anim(unit, gun_name="gun", mag_name="mag", dur=1.0):
+    """换弹：枪上抬、弹匣下坠再插回；手 IK 会跟随枪的握把关键帧重新烘焙。"""
+    gun = _find(unit.root, gun_name)
+    mag = _find(unit.root, mag_name)
+    bx, by, bz = gun.pos
+    mx, my, mz = mag.pos
+    unit.animations["Reload"] = {
+        gun_name: {
+            "tx": [(0.0, bx), (0.2, bx - 0.03), (0.55, bx - 0.03), (0.85, bx)],
+            "ty": [(0.0, by), (0.2, by + 0.03), (0.55, by + 0.03), (0.85, by)],
+            "rz": [(0.0, 0.0), (0.2, -24.0), (0.55, -24.0), (0.85, 0.0)],
+        },
+        mag_name: {
+            "ty": [(0.0, my), (0.22, my), (0.32, my - 0.2),
+                   (0.6, my - 0.2), (0.7, my), (1.0, my)],
+        },
+    }
+
+
 def build_gi_skinned(ik=True, hand_ik=True):
-    """GI 变体：躯干/头/枪刚性；双腿 + 双臂连续蒙皮；脚部 planted-foot IK、Fire 双手握枪 IK。"""
+    """GI 变体：躯干/头/枪刚性；双腿 + 双臂连续蒙皮；脚部双点 IK、Fire 枪独立动画 + 手跟随握把。"""
     base = RA2_BUILDERS["ra2_allies_gi"]()
     root = _to_rig(base)
     rig = _find(root, "rig")
     gun = rig.add(Node("gun", pos=(0.28, 1.08, 0.12)))
     gun.add(Node("grip_rear", pos=(-0.18, -0.04, 0.0)))
     gun.add(Node("grip_front", pos=(0.07, -0.04, 0.0)))
+    mag = gun.add(Node("mag", pos=(0.04, -0.12, 0.0)))
+    mag.part(geom.box((0.06, 0.16, 0.08)), A_DARK)
     leg_tubes, arm_tubes, joints, fingers = [], [], [], []
     legs = []
     for side, sgn in (("l", 1), ("r", -1)):
@@ -271,23 +312,24 @@ def build_gi_skinned(ik=True, hand_ik=True):
         from .ik import bake_foot_ik
         _dip_rig(unit, "Walk", 0.012)
         _dip_rig(unit, "Idle", 0.005)
-        chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", 0.0 if s == "l" else math.pi)
-                  for s in ("l", "r")]
-        bake_foot_ik(unit, chains, ground_y=0.08, stride=0.09, lift=0.07)
+        chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", f"leg_{s}_toe",
+                   0.0 if s == "l" else math.pi) for s in ("l", "r")]
+        bake_foot_ik(unit, chains, ground_y=0.0, stride=0.09, lift=0.07,
+                     sole=GI_SOLE)
     if hand_ik:
-        from .ik import bake_hand_ik
-        from .model import node_globals
-        bind = node_globals(root)
-
-        def _pt(name):
-            m = bind[name]
-            return (m[0][3], m[1][3], m[2][3])
-        grips = [("arm_l", "arm_l_elbow", _pt("hand_l"), _pt("grip_front")),
-                 ("arm_r", "arm_r_elbow", _pt("hand_r"), _pt("grip_rear"))]
-        bake_hand_ik(unit, grips, anim="Fire",
-                     poles=[(0.0, 0.4, 1.0), (0.0, 0.4, -1.0)])
-        for name in fingers:                        # Fire 时手指收拢
+        from .ik import bake_hand_ik_nodes
+        _gun_fire_anim(unit)                        # 先写枪的独立动画
+        grips = [("arm_l", "arm_l_elbow", "hand_l", "grip_front"),
+                 ("arm_r", "arm_r_elbow", "hand_r", "grip_rear")]
+        bake_hand_ik_nodes(unit, grips, anim="Fire", samples=9,
+                           poles=[(0.0, 0.4, 1.0), (0.0, 0.4, -1.0)])
+        _gun_reload_anim(unit)
+        bake_hand_ik_nodes(unit, grips, anim="Reload", samples=9,
+                           poles=[(0.0, 0.4, 1.0), (0.0, 0.4, -1.0)])
+        for name in fingers:                        # Fire 时手指收拢；Reload 半松
             unit.animations["Fire"][name] = {"rx": [(0.0, -70), (0.3, -70)]}
+            unit.animations["Reload"][name] = {
+                "rx": [(0.0, -20), (0.25, -5), (0.55, -5), (0.85, -20), (1.0, -20)]}
     return unit
 
 
@@ -304,7 +346,8 @@ def build_dog_skinned(ik=True):
         knee_name, ankle_name = f"leg_{side}_knee", f"leg_{side}_ankle"
         tubes.append(_leg_chain(root, f"leg_{side}", knee_name, ankle_name,
                                 hip, knee, ankle, 0.065, 0.045,
-                                foot_size=(0.16, 0.045, 0.11), foot_y=-0.045))
+                                heel_size=(0.10, 0.04, 0.11), heel_center=(-0.03, -0.045, 0.0),
+                                toe_center=(0.09, -0.035, 0.0), toe_size=(0.08, 0.035, 0.10)))
         joints.extend([f"leg_{side}", knee_name])
     _finish_skin(root, tubes, joints, S_BODY)
 
@@ -316,9 +359,10 @@ def build_dog_skinned(ik=True):
         _dip_rig(unit, "Walk", 0.02)
         _dip_rig(unit, "Idle", 0.008)
         phases = {"fl": 0.0, "br": 0.0, "fr": math.pi, "bl": math.pi}   # 对角小跑
-        chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", phases[s])
+        chains = [(f"leg_{s}", f"leg_{s}_knee", f"leg_{s}_ankle", f"leg_{s}_toe", phases[s])
                   for s in phases]
-        bake_foot_ik(unit, chains, ground_y=0.068, stride=0.10, lift=0.06)
+        bake_foot_ik(unit, chains, ground_y=0.0, stride=0.10, lift=0.06,
+                     sole=DOG_SOLE)
     return unit
 
 

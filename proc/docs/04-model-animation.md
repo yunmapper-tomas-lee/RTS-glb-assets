@@ -381,11 +381,12 @@ unit = finalize("...", root, anims)       # 与普通单位同一套流程
 - **性能**：`proc/skinning.py` 向量化（numpy）；`render_dirs/anim_strip` 支持 `jobs=N` 多进程，输出与单进程逐字节一致；CLI 加 `--jobs`。
 - 对照产物：`python tools/demo_p35.py` → `generated/p35/{compare_dqs,compare_dqs_texture,textured_skinned}.png`。
 
-### 7.3 P3.6：手部 IK、planted foot、squid 触手
+### 7.3 P3.8：武器独立动画、真实脚底双点 IK、多骨触手
 
-- **3D 两骨骼 IK**（`ik.solve_two_bone_3d`）：先在“肩—目标—pole”平面内用余弦定理解出肘位，再构造完整肩旋转矩阵（局部 x = 铰链法向、局部 -y = 上臂方向）并反解 `rx/ry/rz`。若只用 `rx/rz`（2 自由度），前臂会因缺少绕上臂的 roll 而到不了目标。
-- **精确握把**：GI 的 `rig` 下新增 `gun` 节点 + `grip_rear/grip_front` 挂点，手 IK 的 target 直接取挂点的绑定世界坐标（不再写死数字）；`hand_*` 节点下挂 3 根 `finger_*` 骨，Fire 时三指 `rx=-70°` 收拢。腕部命中误差 <1e-3（单测）。
-- **脚踝骨骼 + planted foot**：腿链 hip→knee→ankle，脚掌改为**平底盒**并刚性挂 ankle；`bake_foot_ik` 左右腿相位差 π：支撑相脚踝固定在 `(base_z, ground_y)` 不滑步，摆动相抬脚+前后摆；ankle 本地 `rx = -(hip+knee)` 让脚底水平。脚底前后两点（heel/toe）在支撑相同时贴地（单测 <1e-3）。
-- **rig 下沉**：原 Walk 的 root 抬升会使髋到脚的距离超过腿长（IK 不可达），变体把 `rig` 的 `ty` 改成小幅下沉（GI 12mm、狗 20mm）。
-- **squid 三段触手**：6 条 arm 各加 elbow + tip 骨（共 18 joints），连续管 arm→elbow→tip；Idle 给 elbow/tip 加带相位差的行波，触手末端摆动更丰富。
-- 产物：`python tools/demo_skinned_units.py` → `generated/skinned_units/{compare_gi,compare_dog,compare_squid,walk_*,hands_gi_fire}.png` 与三个 GLB（Khronos 0/0）。
+- **3D 两骨骼 IK**（`ik.solve_two_bone_3d` / `_solve_3d_len`）：先在“肩—目标—pole”平面内用余弦定理解出肘位，再构造完整肩旋转矩阵（局部 x = 铰链法向、局部 -y = 上臂方向）并反解 `rx/ry/rz`。若只用 `rx/rz`（2 自由度），前臂会因缺少绕上臂的 roll 而到不了目标。
+- **武器独立动画 + 手 IK 同步**：`gun` 节点单独做 Fire 后坐（`tx/ty/rz`）和 Reload 换弹（枪上抬 + `mag` 弹匣下坠/插回）；`bake_hand_ik_nodes` 在 `Fire/Reload` 上按 **枪的关键帧时间 ∪ 均匀采样** 逐帧求解双手，目标直接取 `grip_front/grip_rear` 节点世界坐标——后坐峰值不会漏帧，腕部误差 <1e-3（单测覆盖 Fire/Reload 多个时刻）。
+- **手指骨**：`hand_*` 下 3 根 `finger_*` 骨；Fire 收拢 `-70°`，Reload 半松/再收。
+- **真实脚底双点 IK**：鞋底拆成 heel/toe 两块（`ankle` + `toe` 骨）；由两点局部坐标解脚掌俯仰 `φ = atan2(-(toe_y-heel_y), toe_x-heel_x)`，踝高取 `ground - (heel 点旋转后的 y 偏移)`，支撑相**脚跟/脚尖同时贴地**（单测 <1e-3）；摆动相抬脚并让 `toe` 下压（`rz`）。
+- **rig 下沉**：原 Walk 的 root 抬升会使髋到脚距离超过腿长（IK 不可达），变体把 `rig` 的 `ty` 改成小幅下沉（GI 12mm、狗 20mm）。
+- **多骨触手**：squid 每条触手 **6 根骨骼**（arm + b1..b5，共 **36 joints**），权重沿长度在相邻骨间混合；Idle 按骨序号给相位/递增幅度，形成沿触手传播的逐段行波。
+- 产物：`python tools/demo_skinned_units.py` → `generated/skinned_units/{compare_gi,compare_dog,compare_squid,walk_*,hands_gi_fire,reload_gi}.png` 与三个 GLB（Khronos 0/0）。

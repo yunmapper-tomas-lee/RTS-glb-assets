@@ -40,6 +40,17 @@ def solve_two_bone(hip, knee, ankle, target, bend=-1.0):
     return _solve_len(hip, target, _len_yz(hip, knee), _len_yz(knee, ankle), bend)
 
 
+def solve_two_bone_3d(shoulder, elbow, wrist, target, pole):
+    """3D 两骨骼 IK（肩 3 自由度 + 肘铰链）：用于手/脚精确到位。
+
+    关键：肘部铰链轴必须在“肩—目标—pole”平面法向上，否则 2 自由度肩无法把
+    前臂送到目标。这里直接构造肩的完整旋转矩阵（局部 x=铰链法向、局部 -y=上臂方向），
+    再反解 euler，因此手/脚目标都能精确到达。
+    """
+    return _solve_3d_len(shoulder, target, math.dist(shoulder, elbow),
+                         math.dist(elbow, wrist), pole)
+
+
 def _translation(m):
     return (m[0][3], m[1][3], m[2][3])
 
@@ -58,15 +69,8 @@ def _matrix_to_euler(m):
     return math.degrees(rx), math.degrees(ry), math.degrees(rz)
 
 
-def solve_two_bone_3d(shoulder, elbow, wrist, target, pole):
-    """3D 两骨骼 IK：返回 (shoulder_euler_deg, elbow_rx_deg)。
-
-    关键：肘部铰链轴必须在“肩—目标—pole”平面法向上，否则 2 自由度肩无法把
-    前臂送到目标。这里直接构造肩的完整旋转矩阵（局部 x=铰链法向、局部 -y=上臂方向），
-    再反解 euler，因此手/脚目标都能精确到达。
-    """
-    l1 = math.dist(shoulder, elbow)
-    l2 = math.dist(elbow, wrist)
+def _solve_3d_len(shoulder, target, l1, l2, pole):
+    """给定骨骼长度与肩位置/目标，解 (shoulder_euler_deg, elbow_rx_deg)。"""
     dx, dy, dz = target[0] - shoulder[0], target[1] - shoulder[1], target[2] - shoulder[2]
     dist = math.sqrt(dx * dx + dy * dy + dz * dz)
     dist = max(abs(l1 - l2) + 1e-4, min(l1 + l2 - 1e-4, dist))
@@ -134,6 +138,54 @@ def bake_hand_ik(unit, grips, *, anim="Fire", poles=None):
     return out
 
 
+def bake_hand_ik_nodes(unit, grips, *, anim="Fire", samples=9, poles=None):
+    """手 IK 跟随挂点（P3.8）：目标节点随时间移动（如枪的后坐/换弹），逐采样求解。
+
+    grips: [(shoulder_name, elbow_name, wrist_node_name, target_node_name)]；
+    wrist/target 节点都在根空间（绑定姿势 = 静态 TRS），每帧用 `node_globals`
+    取当前姿势下的世界位置，再按绑定骨骼长度解 IK。
+    采样时间 = 均匀采样 ∪ 目标节点（枪/握把）自身的关键帧时间：后坐峰值是尖峰，
+    只按均匀采样会漏掉峰值，手就会短暂脱开握把。
+    """
+    bind = node_globals(unit.root)
+    spec = unit.animations.setdefault(anim, {})
+    dur = max((keys[-1][0] for props in spec.values() for keys in props.values()), default=0.3) or 0.3
+    ts = {round(dur * i / (samples - 1), 4) for i in range(samples)}
+    parent = {}
+    for n in unit.root.walk():
+        for c in n.children:
+            parent[c.name] = n.name
+    for _sh, _el, _w, target_node in grips:
+        name = target_node
+        while name is not None:                     # 目标自身及其祖先（gun→rig）的关键帧
+            for keys in spec.get(name, {}).values():
+                ts.update(round(t, 4) for t, _v in keys)
+            name = parent.get(name)
+    ts = sorted(ts)
+    per = {g[0]: {"s": [], "e": []} for g in grips}
+    for t in ts:
+        pose = sample_anim(unit, anim, t)
+        globs = node_globals(unit.root, pose)
+        for i, (shoulder, elbow, wrist_node, target_node) in enumerate(grips):
+            pole = poles[i] if poles else (0.0, 0.5, 1.0)
+            bp = _translation(bind[shoulder])
+            l1 = math.dist(bp, _translation(bind[elbow]))
+            l2 = math.dist(_translation(bind[elbow]), _translation(bind[wrist_node]))
+            se, bend = _solve_3d_len(_translation(globs[shoulder]),
+                                     _translation(globs[target_node]), l1, l2, pole)
+            per[shoulder]["s"].append((round(t, 4), [round(v, 3) for v in se]))
+            per[shoulder]["e"].append((round(t, 4), round(bend, 3)))
+    for shoulder, elbow, _w, _t in grips:
+        ss = per[shoulder]["s"]
+        spec[shoulder] = {
+            "rx": [(t, v[0]) for t, v in ss],
+            "ry": [(t, v[1]) for t, v in ss],
+            "rz": [(t, v[2]) for t, v in ss],
+        }
+        spec[elbow] = {"rx": per[shoulder]["e"]}
+    return None
+
+
 def bake_chain_ik(unit, chains, targets_fn, *, anims=("Walk", "Idle"), samples=15, bend=-1.0):
     """把 2 骨骼 IK 烘焙进动画通道。
 
@@ -173,16 +225,43 @@ def bake_chain_ik(unit, chains, targets_fn, *, anims=("Walk", "Idle"), samples=1
     return count
 
 
-def bake_foot_ik(unit, chains, *, ground_y, stride=0.10, lift=0.09, samples=33,
-                 anims=("Walk", "Idle"), bend=-1.0):
-    """脚部贴地 + planted foot（P3.6）。
+def _sole_pitch(sole):
+    """由脚跟/脚尖两个鞋底局部点求脚掌俯仰（绕 z）与选定点的 y 偏移。"""
+    (hx, hy, _hz), (tx, ty, _tz) = sole
+    phi = math.atan2(-(ty - hy), tx - hx)
+    offset = hx * math.sin(phi) + hy * math.cos(phi)
+    return phi, offset
 
-    chains: [(hip, knee, ankle_bone, phase)]。Walk 用交替相位：
-      - 支撑相（半周期）：脚踝固定在 (base_z, ground_y)，不滑步；
-      - 摆动相：抬起 + 前后摆，脚掌按 `-(hip+knee)` 保持水平。
-    Idle：双脚静止贴地。所有角度写入 hip/knee/ankle 的 `rx` 关键帧。
+
+def _rx3(deg):
+    a = math.radians(deg)
+    c, s = math.cos(a), math.sin(a)
+    return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+
+
+def _rz3(deg):
+    a = math.radians(deg)
+    c, s = math.cos(a), math.sin(a)
+    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+
+def _mul3(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def bake_foot_ik(unit, chains, *, ground_y, stride=0.10, lift=0.09, samples=33,
+                 anims=("Walk", "Idle"), bend=-1.0,
+                 sole=((-0.035, -0.08, 0.0), (0.10, -0.065, 0.0))):
+    """脚部贴地 + planted foot + 脚底双点约束（P3.8）。
+
+    chains: [(hip, knee, ankle, toe, phase)]。脚掌俯仰 φ 由鞋底前后两点求出：
+      tanφ = -(toe_y-heel_y)/(toe_x-heel_x)，再令踝高 = ground - (heel 点旋转后的 y 偏移)。
+    这样支撑相脚跟/脚尖同时贴地；摆动相抬脚，脚趾顺带下压。
     """
     bind = node_globals(unit.root)
+    phi, offset = _sole_pitch(sole)
+    ankle_target_y = ground_y - offset
+    toe_bottom = (0.0, -0.02, 0.0)          # 脚趾盒底面（相对 toe 节点）
     for anim in anims:
         spec = unit.animations.get(anim)
         if not spec:
@@ -191,36 +270,43 @@ def bake_foot_ik(unit, chains, *, ground_y, stride=0.10, lift=0.09, samples=33,
         if dur <= 0:
             continue
         ts = [dur * i / (samples - 1) for i in range(samples)]
-        keys = {c[0]: {"hip": [], "knee": [], "ankle": []} for c in chains}
+        keys = {c[0]: {"hip": [], "knee": [], "ankle": [], "toe": []} for c in chains}
         for t in ts:
             pose = sample_anim(unit, anim, t)
             globs = node_globals(unit.root, pose)
-            for hip, knee, ankle, phase in chains:
+            for hip, knee, ankle, toe, phase in chains:
                 hp = _translation(globs[hip])
                 kp = _translation(bind[knee])
                 ap = _translation(bind[ankle])
                 if anim == "Idle":
-                    target = (hp[0], ground_y, ap[2])
-                    extra = 0.0
+                    target = (hp[0], ankle_target_y, ap[2])
+                    toe_rz = 0.0
                 else:
                     p = (2 * math.pi * t / dur + phase) % (2 * math.pi)
                     if p < math.pi:                       # 支撑相：钉在原地
-                        target = (hp[0], ground_y, ap[2])
-                        extra = 0.0
+                        target = (hp[0], ankle_target_y, ap[2])
+                        toe_rz = 0.0
                     else:                                  # 摆动相：抬脚 + 前后摆
                         s = (p - math.pi) / math.pi
-                        y = ground_y + lift * math.sin(math.pi * s)
-                        z = ap[2] + stride * math.sin(math.pi * s)
-                        target = (hp[0], y, z)
-                        extra = 10.0 * math.sin(math.pi * s)   # 脚尖上翘
+                        target = (hp[0], ankle_target_y + lift * math.sin(math.pi * s),
+                                  ap[2] + stride * math.sin(math.pi * s))
+                        toe_rz = -12.0 * math.sin(math.pi * s)
                 bp = _translation(bind[hip])
                 a, b = _solve_len(hp, target, _len_yz(bp, kp), _len_yz(kp, ap), bend=bend)
+                # 脚掌世界俯仰 = Rz(φ)：ankle 本地旋转 = Rx(-(a+b)) · Rz(φ)
+                local = _mul3(_rx3(-(a + b)), _rz3(math.degrees(phi)))
+                arx, ary, arz = _matrix_to_euler(local)
                 keys[hip]["hip"].append((round(t, 4), round(a, 3)))
                 keys[hip]["knee"].append((round(t, 4), round(b, 3)))
-                keys[hip]["ankle"].append((round(t, 4), round(-(a + b) + extra, 3)))
-        for hip, knee, ankle, _phase in chains:
+                keys[hip]["ankle"].append((round(t, 4), round(arx, 3)))
+                keys[hip]["toe"].append((round(t, 4), round(toe_rz, 3)))
+                keys[hip].setdefault("ay", []).append((round(t, 4), round(ary, 3)))
+                keys[hip].setdefault("az", []).append((round(t, 4), round(arz, 3)))
+        for hip, knee, ankle, toe, _phase in chains:
             spec.setdefault(hip, {})["rx"] = keys[hip]["hip"]
             spec.setdefault(knee, {})["rx"] = keys[hip]["knee"]
             spec.setdefault(ankle, {})["rx"] = keys[hip]["ankle"]
+            spec.setdefault(ankle, {})["ry"] = keys[hip]["ay"]
+            spec.setdefault(ankle, {})["rz"] = keys[hip]["az"]
+            spec.setdefault(toe, {})["rz"] = keys[hip]["toe"]
     return None
-

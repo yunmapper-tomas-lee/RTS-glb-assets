@@ -80,6 +80,31 @@ class DualQuaternion(unittest.TestCase):
         self.assertGreater(minor_axis_mean("dqs"), minor_axis_mean("lbs") * 1.03)
 
 
+class WeaponIK(unittest.TestCase):
+    def test_hands_follow_gun_recoil_and_reload(self):
+        from proc.model import node_globals, sample_anim
+        unit = build_gi_skinned()
+        self.assertIn("Reload", unit.animations)
+        for anim, times in (("Fire", (0.0, 0.05, 0.14, 0.3)),
+                            ("Reload", (0.0, 0.2, 0.32, 0.6, 1.0))):
+            for t in times:
+                globs = node_globals(unit.root, sample_anim(unit, anim, t))
+                for side, grip in (("l", "grip_front"), ("r", "grip_rear")):
+                    target = tuple(globs[grip][i][3] for i in range(3))
+                    wrist = tuple(globs[f"hand_{side}"][i][3] for i in range(3))
+                    self.assertLess(math.dist(wrist, target), 2e-3, f"{anim} {side} t={t}")
+
+    def test_gun_and_magazine_animated(self):
+        from proc.model import node_globals, sample_anim
+        unit = build_gi_skinned()
+        g0 = node_globals(unit.root, sample_anim(unit, "Reload", 0.0))
+        g1 = node_globals(unit.root, sample_anim(unit, "Reload", 0.35))
+        self.assertGreater(abs(g1["mag"][1][3] - g0["mag"][1][3]), 0.1)   # 弹匣下坠
+        p0 = tuple(g0["grip_front"][i][3] for i in range(3))
+        p1 = tuple(g1["grip_front"][i][3] for i in range(3))
+        self.assertGreater(math.dist(p0, p1), 0.02)                       # 枪上抬/握把移动
+
+
 class FootIK(unittest.TestCase):
     def test_solver_reaches_target(self):
         hip, knee, ankle = (0.0, 0.8, 0.0), (0.0, 0.45, 0.0), (0.0, 0.1, 0.0)
@@ -98,15 +123,27 @@ class FootIK(unittest.TestCase):
     def test_hand_ik_reaches_weapon(self):
         from proc.model import node_globals, sample_anim
         unit = build_gi_skinned()
-        bind = node_globals(unit.root)
-        globs = node_globals(unit.root, sample_anim(unit, "Fire", 0.0))
-        for side, grip in (("l", "grip_front"), ("r", "grip_rear")):
-            target = tuple(bind[grip][i][3] for i in range(3))
-            wrist = tuple(globs[f"hand_{side}"][i][3] for i in range(3))
-            self.assertLess(math.dist(wrist, target), 1e-3, side)
+        for t in (0.0, 0.05, 0.12, 0.3):
+            globs = node_globals(unit.root, sample_anim(unit, "Fire", t))
+            for side, grip in (("l", "grip_front"), ("r", "grip_rear")):
+                target = tuple(globs[grip][i][3] for i in range(3))
+                wrist = tuple(globs[f"hand_{side}"][i][3] for i in range(3))
+                self.assertLess(math.dist(wrist, target), 2e-3, f"{side} t={t}")
+
+    def test_gun_recoil_moves_grips(self):
+        from proc.model import node_globals, sample_anim
+        unit = build_gi_skinned()
+        g0 = node_globals(unit.root, sample_anim(unit, "Fire", 0.0))["gun"]
+        g1 = node_globals(unit.root, sample_anim(unit, "Fire", 0.05))["gun"]
+        self.assertLess(g1[0][3] - g0[0][3], -0.05)     # 后坐：枪沿 -x 退
+        self.assertIn("gun", unit.animations["Fire"])
 
     def test_planted_foot_stays_in_place(self):
         from proc.model import node_globals, sample_anim
+        from proc.skinned_units import GI_SOLE
+        (hx, hy, _), (tx, ty, _) = GI_SOLE
+        phi = math.atan2(-(ty - hy), tx - hx)
+        expect_y = -(hx * math.sin(phi) + hy * math.cos(phi))
         unit = build_gi_skinned()
         dur = max(k[-1][0] for spec in unit.animations["Walk"].values() for k in spec.values())
         zs, ys = [], []
@@ -117,18 +154,19 @@ class FootIK(unittest.TestCase):
             zs.append(g[2][3])
             ys.append(g[1][3])
         self.assertLess(max(zs) - min(zs), 1e-3)
-        self.assertLess(max(abs(y - 0.08) for y in ys), 1e-3)
+        self.assertLess(max(abs(y - expect_y) for y in ys), 1e-3)
 
     def test_sole_heel_and_toe_touch_ground(self):
-        """平底脚掌双点约束：支撑相脚跟/脚尖同时贴地。"""
+        """脚底双点 IK：支撑相脚跟/脚尖同时贴地。"""
         from proc.model import mat_apply, node_globals, sample_anim
+        from proc.skinned_units import GI_SOLE
         unit = build_gi_skinned()
         ys = {"heel": [], "toe": []}
         for i in range(4):
             t = 0.7 * 0.25 * i / 3
             g = node_globals(unit.root, sample_anim(unit, "Walk", t))["leg_l_ankle"]
-            ys["heel"].append(mat_apply(g, (-0.06, -0.08, 0.0))[1])
-            ys["toe"].append(mat_apply(g, (0.13, -0.08, 0.0))[1])
+            ys["heel"].append(mat_apply(g, GI_SOLE[0])[1])
+            ys["toe"].append(mat_apply(g, GI_SOLE[1])[1])
         for name, vals in ys.items():
             self.assertLess(max(abs(y) for y in vals), 1e-3, name)
 
@@ -136,7 +174,7 @@ class FootIK(unittest.TestCase):
         for build in (build_gi_skinned, build_dog_skinned):
             for ik in (True, False):
                 unit = build(ik=ik)
-                knee_names = {n.name for n in unit.nodes() if n.name.endswith("_ankle")}
+                knee_names = {n.name for n in unit.nodes() if n.name.endswith(("_ankle", "_toe"))}
                 foot_meshes = {id(m) for m, _c, _s in _bone_parts(unit, knee_names)}
                 from proc.model import sample_anim
                 ys = []

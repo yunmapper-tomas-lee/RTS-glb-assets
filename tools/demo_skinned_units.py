@@ -88,6 +88,12 @@ def main():
         img.alpha_composite(label(a, "GI Fire: both hands on gun (IK)"), (0, 0))
         img.alpha_composite(label(b, "GI Fire: recoil, hands follow"), (CELL, 0))
         img.save(OUT / "hands_gi_fire.png")
+        r0 = render_unit(gi, yaw_deg=35, cell=CELL, anim_name="Reload", t=0.0)
+        r1 = render_unit(gi, yaw_deg=35, cell=CELL, anim_name="Reload", t=0.35)
+        img = Image.new("RGBA", (CELL * 2, CELL), (30, 30, 30, 255))
+        img.alpha_composite(label(r0, "GI Reload t=0: grip"), (0, 0))
+        img.alpha_composite(label(r1, "GI Reload t=0.35: mag drop"), (CELL, 0))
+        img.save(OUT / "reload_gi.png")
     print("saved →", OUT)
 
 
